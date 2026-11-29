@@ -697,6 +697,16 @@ class StreamingIT extends AbstractRabbitMQIT {
      */
     @Test
     void streamingNamedSourceResumesFromCheckpoint() throws Exception {
+        assertNamedSourceResumesFromCheckpoint("orders");
+    }
+
+    /** Spark accepts all-digit names; "7" must not be read as the eighth source. */
+    @Test
+    void streamingNumericNamedSourceResumesFromCheckpoint() throws Exception {
+        assertNamedSourceResumesFromCheckpoint("7");
+    }
+
+    private void assertNamedSourceResumesFromCheckpoint(String sourceName) throws Exception {
         java.lang.reflect.Method nameMethod;
         try {
             nameMethod = org.apache.spark.sql.streaming.DataStreamReader.class
@@ -726,7 +736,7 @@ class StreamingIT extends AbstractRabbitMQIT {
                         .option("addressResolverClass",
                                 "io.github.lukaszsamson.spark.rabbitmq.TestAddressResolver");
                 reader = (org.apache.spark.sql.streaming.DataStreamReader)
-                        nameMethod.invoke(reader, "orders");
+                        nameMethod.invoke(reader, sourceName);
 
                 StreamingQuery query = reader.load()
                         .writeStream()
@@ -743,7 +753,7 @@ class StreamingIT extends AbstractRabbitMQIT {
                     // Spark 4.3 writes "v2" with "orders:{...}"; Spark 4.2 keeps the
                     // positional "v1" layout even for named sources.
                     if ("v2".equals(offsetLog.get(0))) {
-                        assertThat(offsetLog).anyMatch(line -> line.startsWith("orders:"));
+                        assertThat(offsetLog).anyMatch(line -> line.startsWith(sourceName + ":"));
                     } else {
                         assertThat(offsetLog.get(0)).isEqualTo("v1");
                         assertThat(offsetLog).anyMatch(line -> line.startsWith("{")

@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Spark 4.2 and 4.3 support: new `spark-rabbitmq-streams-connector-spark42` and `spark-rabbitmq-streams-connector-spark43` artifacts (Scala 2.13), built and tested against Spark 4.2.1 and 4.3.0.
 - Real-time mode reads work on every Spark 4.2.x release, including 4.2.0, whose `SupportsRealTimeRead` only declares the two-argument `nextWithTimeout`.
 - Stateful real-time queries on Spark 4.3 (aggregation, `dropDuplicates`) are covered by integration tests with the RabbitMQ source.
-- Checkpoint offset fallback (stop-time broker offset reporting, missing-partition recovery) understands Spark 4.2+ named sources (`sources/<name>`) and the v2 `sourceId:offset` offset log written by Spark 4.3.
+- Checkpoint offset fallback (stop-time broker offset reporting, missing-partition recovery) understands Spark 4.2+ named sources (`sources/<name>`) and the v2 `sourceId:offset` offset log written by Spark 4.3. On Spark 4.2, which keeps the positional log for named sources, the fallback applies to single-source queries only.
 
 ### Changed
 - Integration tests run against Spark 4.3 by default.

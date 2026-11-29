@@ -1978,23 +1978,37 @@ class RabbitMQMicroBatchStreamTest {
         }
 
         @Test
-        void stopCheckpointFallbackMatchesNamedSourceInPositionalOffsetsLog() throws Exception {
+        void stopCheckpointFallbackReadsSingleNamedSourceFromPositionalOffsetsLog() throws Exception {
             // Spark 4.2 names the source directory but keeps the positional v1 log.
             OffsetTrackingEnvironment env = stopWithCheckpoint("orders", List.of(
                     "v1",
                     "{\"batchWatermarkMs\":0,\"batchTimestampMs\":0,\"conf\":{}}",
-                    "{\"other-stream\":7}",
                     "{\"test-stream\":11}"));
 
             assertThat(env.recordedOffsets).containsExactly(Map.entry("test-stream", 10L));
         }
 
         @Test
-        void stopCheckpointFallbackSkipsAmbiguousNamedSourceInPositionalOffsetsLog() throws Exception {
+        void stopCheckpointFallbackReadsSingleNumericNamedSourceFromPositionalOffsetsLog()
+                throws Exception {
+            // "7" is a legal source name; it is not the eighth source.
+            OffsetTrackingEnvironment env = stopWithCheckpoint("7", List.of(
+                    "v1",
+                    "{\"batchWatermarkMs\":0,\"batchTimestampMs\":0,\"conf\":{}}",
+                    "{\"test-stream\":11}"));
+
+            assertThat(env.recordedOffsets).containsExactly(Map.entry("test-stream", 10L));
+        }
+
+        @Test
+        void stopCheckpointFallbackSkipsNamedSourceInMultiSourcePositionalOffsetsLog()
+                throws Exception {
+            // Only one entry mentions this source's stream, but that does not prove it is
+            // this source's entry, so nothing may be taken from the log.
             OffsetTrackingEnvironment env = stopWithCheckpoint("orders", List.of(
                     "v1",
                     "{\"batchWatermarkMs\":0,\"batchTimestampMs\":0,\"conf\":{}}",
-                    "{\"test-stream\":5}",
+                    "{\"other-stream\":7}",
                     "{\"test-stream\":11}"));
 
             assertThat(env.recordedOffsets).isEmpty();

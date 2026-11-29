@@ -138,7 +138,10 @@ StreamingQuery query = stream.writeStream()
 - Set `spark.sql.streaming.realTimeMode.allowlistCheck=false` on the session.
 - On Spark 4.3+, also set `.option("asyncProgressTrackingEnabled", "false")` on `writeStream()`. Spark 4.3 enables async progress tracking by default for stateless real-time queries and rejects any sink outside its built-in list with `Sink ... does not support async progress tracking`.
 
-**Named sources (Spark 4.2+).** Sources named with `DataStreamReader.name(...)` under `spark.sql.streaming.queryEvolution.enableSourceEvolution=true` are supported, including the `sourceId:offset` (v2) offset log that Spark 4.3 uses for them.
+**Named sources (Spark 4.2+).** Sources named with `DataStreamReader.name(...)` under `spark.sql.streaming.queryEvolution.enableSourceEvolution=true` are supported, including the `sourceId:offset` (v2) offset log that Spark 4.3 uses for them. Two limits apply:
+
+- On Spark 4.2 the offset log stays positional even for named sources. Stop-time broker offset reporting (`storeBrokerOffsets`) and the checkpoint fallback for newly discovered superstream partitions then work only for single-source queries; with several named sources they are skipped, because a log entry cannot be attributed to a source by name. Query recovery itself is unaffected.
+- A named query started on Spark 4.2 cannot resume its checkpoint on Spark 4.3 with source evolution still enabled. Spark rejects it with `STREAMING_QUERY_EVOLUTION_ERROR.CANNOT_ENABLE_ON_EXISTING_CHECKPOINT` before the connector is involved. Start such a query from a new checkpoint on 4.3.
 
 ## Data model
 

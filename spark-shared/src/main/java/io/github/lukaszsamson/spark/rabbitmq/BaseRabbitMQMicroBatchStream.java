@@ -2635,6 +2635,10 @@ class BaseRabbitMQMicroBatchStream
      * {@code <sourceId>:<offset json>} lines in no guaranteed order, where the
      * source id is the source name or the positional index, again matching the
      * last segment of the metadata path.
+     *
+     * <p>Spark 4.2 names the metadata path of a named source but still writes
+     * version 1. That is resolved only for a single-source query; with several
+     * sources the entry cannot be attributed and {@code null} is returned.
      */
     private Map<String, Long> selectCheckpointOffsets(
             List<String> lines,
@@ -2651,36 +2655,50 @@ class BaseRabbitMQMicroBatchStream
             return null;
         }
 
-        Integer sourceIndex = parseNonNegativeInt(sourceId);
-        if (sourceIndex != null) {
-            int lineIndex = 2 + sourceIndex;
-            if (lineIndex >= lines.size()) {
-                return null;
-            }
-            return parseCheckpointOffsetLine(lines.get(lineIndex), knownStreams);
-        }
-
-        // Named source with a positional log (Spark 4.2 keeps the v1 layout for named
-        // sources). The name does not give the position, so accept an entry only when
-        // exactly one can belong to this source.
+        // Positional (v1) log. A single entry is this source's whatever the directory
+        // is called: Spark accepts all-digit source names, so "sources/7" need not
+        // mean the eighth source.
         if (lines.size() == 3) {
             return parseCheckpointOffsetLine(lines.get(2), knownStreams);
         }
-        if (knownStreams.isEmpty()) {
+
+        // Several sources. Named sources (Spark 4.2 keeps the v1 layout for them) give
+        // no proven mapping from name to position, and matching entries by stream name
+        // can pick another source's offsets, e.g. after a superstream's partitions
+        // change. Skip the fallback rather than risk resuming from the wrong offsets.
+        // Naming is all-or-nothing and requires source evolution, so that setting also
+        // identifies an all-digit name.
+        Integer sourceIndex = parseNonNegativeInt(sourceId);
+        if (sourceIndex == null || isSourceEvolutionEnabled()) {
+            LOG.debug("Skipping checkpoint offset fallback for named source '{}': positional " +
+                    "offset log with {} sources", sourceId, lines.size() - 2);
             return null;
         }
-        Map<String, Long> match = null;
-        for (int i = 2; i < lines.size(); i++) {
-            Map<String, Long> parsed = parseCheckpointOffsetLine(lines.get(i), knownStreams);
-            if (parsed == null) {
-                continue;
-            }
-            if (match != null) {
-                return null;
-            }
-            match = parsed;
+        int lineIndex = 2 + sourceIndex;
+        if (lineIndex >= lines.size()) {
+            return null;
         }
-        return match;
+        return parseCheckpointOffsetLine(lines.get(lineIndex), knownStreams);
+    }
+
+    /**
+     * Whether the query runs with {@code spark.sql.streaming.queryEvolution.enableSourceEvolution},
+     * in which case Spark requires every source to be named.
+     */
+    boolean isSourceEvolutionEnabled() {
+        try {
+            Option<SparkSession> session = SparkSession.getActiveSession();
+            if (session == null || session.isEmpty()) {
+                session = SparkSession.getDefaultSession();
+            }
+            if (session == null || session.isEmpty()) {
+                return false;
+            }
+            return Boolean.parseBoolean(session.get().conf()
+                    .get("spark.sql.streaming.queryEvolution.enableSourceEvolution", "false"));
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     private Map<String, Long> parseCheckpointOffsetLine(
