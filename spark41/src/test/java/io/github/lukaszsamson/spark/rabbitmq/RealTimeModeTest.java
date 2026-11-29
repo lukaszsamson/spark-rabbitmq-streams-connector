@@ -485,6 +485,41 @@ class RealTimeModeTest {
         }
 
         @Test
+        void readerDeclaresBothNextWithTimeoutOverloads() throws Exception {
+            // Spark 4.1 calls the one-argument overload; Spark 4.2+ calls the
+            // two-argument one, which is abstract in Spark 4.2.0. The reader must
+            // declare both itself so one source works on every 4.x engine.
+            assertThat(RabbitMQPartitionReader.class
+                    .getDeclaredMethod("nextWithTimeout", Long.class)).isNotNull();
+            assertThat(RabbitMQPartitionReader.class
+                    .getDeclaredMethod("nextWithTimeout", Long.class, Long.class)).isNotNull();
+        }
+
+        @Test
+        void twoArgumentNextWithTimeoutDelegatesToTimeoutOnly() throws Exception {
+            Map<String, String> opts = new LinkedHashMap<>();
+            opts.put("endpoints", "localhost:5552");
+            opts.put("stream", "test-stream");
+            opts.put("pollTimeoutMs", "10");
+            ConnectorOptions options = new ConnectorOptions(opts);
+
+            RabbitMQInputPartition partition = new RabbitMQInputPartition(
+                    "test-stream", 0, Long.MAX_VALUE, options);
+            RabbitMQPartitionReader reader = new RabbitMQPartitionReader(
+                    partition, partition.getOptions());
+
+            setPrivateField(reader, "consumer", new NoopConsumer());
+            setPrivateField(reader, "queue", new LinkedBlockingQueue<>());
+
+            // A start time far from the wall clock must not affect the wait.
+            long startNanos = System.nanoTime();
+            SupportsRealTimeRead.RecordStatus status = reader.nextWithTimeout(0L, 50L);
+            long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+            assertThat(status.hasRecord()).isFalse();
+            assertThat(elapsedMs).isLessThan(5_000L);
+        }
+
+        @Test
         void nextWithTimeoutCompletesGracefullyOnDataLossWhenFailOnDataLossFalse()
                 throws Exception {
             Map<String, String> opts = new LinkedHashMap<>();

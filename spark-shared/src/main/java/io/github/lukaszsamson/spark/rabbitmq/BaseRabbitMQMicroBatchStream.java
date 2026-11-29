@@ -67,6 +67,8 @@ class BaseRabbitMQMicroBatchStream
 
     /** Timeout for broker offset commit (best-effort, Spark checkpoint is source of truth). */
     static final int COMMIT_TIMEOUT_SECONDS = 30;
+    /** Version marker of Spark's {@code sourceId:offset} offset log layout. */
+    private static final String CHECKPOINT_OFFSET_LOG_V2 = "v2";
     static final long STOP_EXECUTOR_AWAIT_SECONDS = 3L;
     /** Reuse full latestOffset() results briefly to keep per-trigger planning stable. */
     static final long LATEST_OFFSET_RESULT_CACHE_WINDOW_MS = 250L;
@@ -2566,8 +2568,8 @@ class BaseRabbitMQMicroBatchStream
         if (context == null) {
             return null;
         }
-        if (context.sourceIndex() == null) {
-            LOG.debug("Skipping stop-time checkpoint offset fallback for '{}' because source index " +
+        if (context.sourceId() == null) {
+            LOG.debug("Skipping stop-time checkpoint offset fallback for '{}' because source id " +
                             "cannot be derived from checkpoint path",
                     checkpointLocation);
             return null;
@@ -2601,11 +2603,7 @@ class BaseRabbitMQMicroBatchStream
                 knownStreams.addAll(discovered);
             }
 
-            int lineIndex = 2 + context.sourceIndex();
-            if (lineIndex >= lines.size()) {
-                return null;
-            }
-            Map<String, Long> parsed = parseCheckpointOffsetLine(lines.get(lineIndex), knownStreams);
+            Map<String, Long> parsed = selectCheckpointOffsets(lines, context.sourceId(), knownStreams);
             if (parsed != null) {
                 return parsed;
             }
@@ -2614,6 +2612,65 @@ class BaseRabbitMQMicroBatchStream
                     checkpointLocation, e.toString());
         }
         return null;
+    }
+
+    /**
+     * Pick this source's entry out of a Spark offset log file.
+     *
+     * <p>Spark writes two layouts. Version 1 (the default) lists one offset per
+     * line in source order, so the source is found by its positional index, which
+     * is also the last segment of its {@code sources/<index>} metadata path.
+     * Version 2 (used by Spark 4.3+ for named sources, and whenever
+     * {@code spark.sql.streaming.offsetLog.formatVersion=2}) writes
+     * {@code <sourceId>:<offset json>} lines in no guaranteed order, where the
+     * source id is the source name or the positional index, again matching the
+     * last segment of the metadata path.
+     */
+    private Map<String, Long> selectCheckpointOffsets(
+            List<String> lines,
+            String sourceId,
+            Set<String> knownStreams) {
+        if (CHECKPOINT_OFFSET_LOG_V2.equals(lines.get(0).trim())) {
+            String prefix = sourceId + ":";
+            for (int i = 2; i < lines.size(); i++) {
+                String line = lines.get(i);
+                if (line.startsWith(prefix)) {
+                    return parseCheckpointOffsetLine(line.substring(prefix.length()), knownStreams);
+                }
+            }
+            return null;
+        }
+
+        Integer sourceIndex = parseNonNegativeInt(sourceId);
+        if (sourceIndex != null) {
+            int lineIndex = 2 + sourceIndex;
+            if (lineIndex >= lines.size()) {
+                return null;
+            }
+            return parseCheckpointOffsetLine(lines.get(lineIndex), knownStreams);
+        }
+
+        // Named source with a positional log (Spark 4.2 keeps the v1 layout for named
+        // sources). The name does not give the position, so accept an entry only when
+        // exactly one can belong to this source.
+        if (lines.size() == 3) {
+            return parseCheckpointOffsetLine(lines.get(2), knownStreams);
+        }
+        if (knownStreams.isEmpty()) {
+            return null;
+        }
+        Map<String, Long> match = null;
+        for (int i = 2; i < lines.size(); i++) {
+            Map<String, Long> parsed = parseCheckpointOffsetLine(lines.get(i), knownStreams);
+            if (parsed == null) {
+                continue;
+            }
+            if (match != null) {
+                return null;
+            }
+            match = parsed;
+        }
+        return match;
     }
 
     private Map<String, Long> parseCheckpointOffsetLine(
@@ -2642,13 +2699,13 @@ class BaseRabbitMQMicroBatchStream
         Path parent = sourceCheckpointPath.getParent();
         if (fileName != null && !fileName.isEmpty() && parent != null) {
             String parentName = parent.getName();
-            Integer sourceIndex = parseNonNegativeInt(fileName);
-            if (sourceIndex != null && "sources".equals(parentName)) {
+            // sources/<index> for positional sources, sources/<name> for named ones.
+            if ("sources".equals(parentName)) {
                 Path queryCheckpointPath = parent.getParent();
                 if (queryCheckpointPath == null) {
                     return null;
                 }
-                return new CheckpointOffsetContext(queryCheckpointPath, sourceIndex);
+                return new CheckpointOffsetContext(queryCheckpointPath, fileName);
             }
         }
         return new CheckpointOffsetContext(sourceCheckpointPath, null);
@@ -2670,7 +2727,7 @@ class BaseRabbitMQMicroBatchStream
         }
     }
 
-    private record CheckpointOffsetContext(Path queryCheckpointPath, Integer sourceIndex) {
+    private record CheckpointOffsetContext(Path queryCheckpointPath, String sourceId) {
     }
 
     private Path toCheckpointPath() {

@@ -8,15 +8,15 @@
 
 ## Unit Tests
 
-Unit tests live in `core` and the four `*-tests` modules that run the shared test suite against each Spark/Scala combination. They use mocks and do not require Docker. The `spark35_2.12` artifact module compiles the connector sources against Spark 3.5 with Scala 2.12; `spark35_2.12-tests` runs the shared unit suite for that combination. The shared unit suite (more than 2,500 tests across core and the four Spark combinations) covers option parsing and validation, source schema and row mapping, AMQP property coercions, offset JSON round-trip, tail and timestamp offset resolution, admission control and read limits, split-offset merge, push-to-pull queue bridge, sink confirm tracking and routing, and Spark 4.1 real-time mode.
+Unit tests live in `core` and the six `*-tests` modules that run the shared test suite against each Spark/Scala combination. They use mocks and do not require Docker. The `spark35_2.12` artifact module compiles the connector sources against Spark 3.5 with Scala 2.12; `spark35_2.12-tests` runs the shared unit suite for that combination. Likewise the `spark42` and `spark43` modules compile the `spark41` sources against Spark 4.2 and 4.3, and `spark42-tests` / `spark43-tests` run the shared suite there. The shared unit suite (more than 2,500 tests across core and the six Spark combinations) covers option parsing and validation, source schema and row mapping, AMQP property coercions, offset JSON round-trip, tail and timestamp offset resolution, admission control and read limits, split-offset merge, push-to-pull queue bridge, sink confirm tracking and routing, and Spark 4.1+ real-time mode.
 
 ```bash
-mvn verify -pl core,spark35-tests,spark35_2.12-tests,spark40-tests,spark41-tests -am
+mvn verify -pl core,spark35-tests,spark35_2.12-tests,spark40-tests,spark41-tests,spark42-tests,spark43-tests -am
 ```
 
 ## Mutation Testing (PIT)
 
-Mutation testing is configured in the `spark35-tests`, `spark35_2.12-tests`, `spark40-tests`, and `spark41-tests` modules
+Mutation testing is configured in the `spark35-tests`, `spark35_2.12-tests`, `spark40-tests`, `spark41-tests`, `spark42-tests`, and `spark43-tests` modules
 to exercise the shared unit test suite against each Spark version.
 
 ```bash
@@ -33,6 +33,14 @@ mvn -pl spark40-tests -am org.pitest:pitest-maven:mutationCoverage
 
 ```bash
 mvn -pl spark41-tests -am org.pitest:pitest-maven:mutationCoverage
+```
+
+```bash
+mvn -pl spark42-tests -am org.pitest:pitest-maven:mutationCoverage
+```
+
+```bash
+mvn -pl spark43-tests -am org.pitest:pitest-maven:mutationCoverage
 ```
 
 ## Integration Tests
@@ -59,8 +67,14 @@ mvn verify -pl it-tests -am -Pspark35-scala212
 # Spark 4.0
 mvn verify -pl it-tests -am -Pspark40
 
-# Spark 4.1 (default, profile optional)
+# Spark 4.1
 mvn verify -pl it-tests -am -Pspark41
+
+# Spark 4.2
+mvn verify -pl it-tests -am -Pspark42
+
+# Spark 4.3 (default, profile optional)
+mvn verify -pl it-tests -am -Pspark43
 ```
 
 Run a subset of integration tests:

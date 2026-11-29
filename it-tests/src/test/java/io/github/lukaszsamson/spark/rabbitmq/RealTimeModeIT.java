@@ -736,6 +736,9 @@ class RealTimeModeIT extends AbstractRabbitMQIT {
                     .option("addressResolverClass",
                             "io.github.lukaszsamson.spark.rabbitmq.TestAddressResolver")
                     .option("checkpointLocation", sinkCheckpointDir.toString())
+                    // Spark 4.3 turns async progress tracking on by default for stateless
+                    // real-time queries and only accepts its built-in sinks with it.
+                    .option("asyncProgressTrackingEnabled", "false")
                     .trigger(createRealTimeTrigger("2 seconds"))
                     .start();
 
@@ -755,6 +758,158 @@ class RealTimeModeIT extends AbstractRabbitMQIT {
             spark.conf().unset("spark.sql.streaming.realTimeMode.allowlistCheck");
             deleteStream(sinkStream);
         }
+    }
+
+    @Test
+    void realTimeModeConnectorSinkRejectsDefaultAsyncProgressTracking() throws Exception {
+        Assumptions.assumeTrue(isSparkAtLeast(4, 3),
+                "Async progress tracking is on by default for real-time mode since Spark 4.3");
+        String sinkStream = uniqueStreamName();
+        createStream(sinkStream);
+        spark.conf().set("spark.sql.streaming.realTimeMode.allowlistCheck", "false");
+        try {
+            assertThatThrownBy(() -> spark.readStream()
+                    .format("rabbitmq_streams")
+                    .option("endpoints", streamEndpoint())
+                    .option("stream", sourceStream)
+                    .option("startingOffsets", "earliest")
+                    .option("metadataFields", "")
+                    .option("addressResolverClass",
+                            "io.github.lukaszsamson.spark.rabbitmq.TestAddressResolver")
+                    .load()
+                    .select("value")
+                    .writeStream()
+                    .format("rabbitmq_streams")
+                    .outputMode("update")
+                    .option("endpoints", streamEndpoint())
+                    .option("stream", sinkStream)
+                    .option("addressResolverClass",
+                            "io.github.lukaszsamson.spark.rabbitmq.TestAddressResolver")
+                    .option("checkpointLocation",
+                            Files.createTempDirectory("spark-rt-sink-checkpoint-").toString())
+                    .trigger(createRealTimeTrigger("2 seconds"))
+                    .start())
+                    .hasMessageContaining("does not support async progress tracking");
+        } finally {
+            spark.conf().unset("spark.sql.streaming.realTimeMode.allowlistCheck");
+            deleteStream(sinkStream);
+        }
+    }
+
+    // ---- Stateful real-time mode (Spark 4.3+) ----
+
+    @Test
+    void realTimeModeStatefulDropDuplicates() throws Exception {
+        Assumptions.assumeTrue(isSparkAtLeast(4, 3),
+                "Stateful real-time mode requires Spark 4.3+");
+        // Same 10 payloads published twice.
+        publishMessages(sourceStream, 10, "dedup-");
+        publishMessages(sourceStream, 10, "dedup-");
+        Thread.sleep(2000);
+
+        spark.conf().set("spark.sql.shuffle.partitions", "2");
+        StreamingQuery query;
+        try {
+            query = spark.readStream()
+                    .format("rabbitmq_streams")
+                    .option("endpoints", streamEndpoint())
+                    .option("stream", sourceStream)
+                    .option("startingOffsets", "earliest")
+                    .option("metadataFields", "")
+                    .option("addressResolverClass",
+                            "io.github.lukaszsamson.spark.rabbitmq.TestAddressResolver")
+                    .load()
+                    .select("value")
+                    .dropDuplicates("value")
+                    .writeStream()
+                    .outputMode("update")
+                    .foreach(new RowCollector())
+                    .option("checkpointLocation", checkpointDir.toString())
+                    .trigger(createRealTimeTrigger("2 seconds"))
+                    .start();
+        } finally {
+            spark.conf().set("spark.sql.shuffle.partitions", "4");
+        }
+
+        try {
+            awaitAtLeastPayloadsWithPrefix("dedup-", 10, 60_000);
+            // Live duplicates arriving in a later batch must be dropped as well.
+            publishMessages(sourceStream, 10, "dedup-");
+            publishMessages(sourceStream, 5, "fresh-");
+            awaitAtLeastPayloadsWithPrefix("fresh-", 5, 60_000);
+            assertThat(query.exception().isDefined()).isFalse();
+        } finally {
+            query.stop();
+        }
+
+        assertThat(payloadsWithPrefix("dedup-")).hasSize(10);
+        assertThat(payloadsWithPrefix("fresh-")).hasSize(5);
+        assertThat(COLLECTED_ROWS).hasSize(15);
+    }
+
+    @Test
+    void realTimeModeStatefulAggregation() throws Exception {
+        Assumptions.assumeTrue(isSparkAtLeast(4, 3),
+                "Stateful real-time mode requires Spark 4.3+");
+        publishMessages(sourceStream, 25, "agg-");
+        Thread.sleep(2000);
+
+        spark.conf().set("spark.sql.shuffle.partitions", "2");
+        StreamingQuery query;
+        try {
+            query = spark.readStream()
+                    .format("rabbitmq_streams")
+                    .option("endpoints", streamEndpoint())
+                    .option("stream", sourceStream)
+                    .option("startingOffsets", "earliest")
+                    .option("addressResolverClass",
+                            "io.github.lukaszsamson.spark.rabbitmq.TestAddressResolver")
+                    .load()
+                    .groupBy("stream")
+                    .count()
+                    .writeStream()
+                    .outputMode("update")
+                    .foreach(new RowCollector())
+                    .option("checkpointLocation", checkpointDir.toString())
+                    .trigger(createRealTimeTrigger("2 seconds"))
+                    .start();
+        } finally {
+            spark.conf().set("spark.sql.shuffle.partitions", "4");
+        }
+
+        try {
+            awaitMaxCount(25L, 60_000);
+            publishMessages(sourceStream, 15, "agg-live-");
+            awaitMaxCount(40L, 60_000);
+            assertThat(query.exception().isDefined()).isFalse();
+        } finally {
+            query.stop();
+        }
+
+        assertThat(maxCollectedCount()).isEqualTo(40L);
+        assertThat(COLLECTED_ROWS).allMatch(row -> sourceStream.equals(row.<String>getAs("stream")));
+    }
+
+    private static long maxCollectedCount() {
+        long max = 0L;
+        for (Row row : COLLECTED_ROWS) {
+            max = Math.max(max, row.<Long>getAs("count"));
+        }
+        return max;
+    }
+
+    private static void awaitMaxCount(long expected, long timeoutMs) throws Exception {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (maxCollectedCount() < expected && System.currentTimeMillis() < deadline) {
+            Thread.sleep(200);
+        }
+    }
+
+    private static boolean isSparkAtLeast(int major, int minor) {
+        String[] parts = spark.version().split("\\.");
+        int actualMajor = Integer.parseInt(parts[0]);
+        int actualMinor = Integer.parseInt(parts[1]);
+        return actualMajor > major || (actualMajor == major && actualMinor >= minor);
     }
 
     // ---- Helpers ----
