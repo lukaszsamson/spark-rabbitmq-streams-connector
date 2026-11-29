@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Release automation now uses Central Publishing Maven Plugin `0.11.0`, waits for automatic publication, and can resume an already-validated Central deployment for up to 30 minutes without uploading duplicate artifacts.
 
 ### Fixed
+- Stopping a query now stores the offset of its last completed batch on the broker (`storeBrokerOffsets`). Spark never passes the final batch to `commit()`, so `stop()` used to store the previous batch's offset whenever any earlier commit had been seen, for example after every checkpoint resume.
 - Transient RabbitMQ stream-stat RPC failures during connection or super-stream partition recovery are retried without masking missing/unavailable-stream data-loss semantics or Spark query cancellation.
 
 ## [0.2.0] - 2026-07-13

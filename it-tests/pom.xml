@@ -106,7 +106,7 @@
         <profile>
             <id>spark41</id>
             <properties>
-                <spark.version>${spark43.version}</spark.version>
+                <spark.version>${spark41.version}</spark.version>
                 <it.connector.artifact>spark-rabbitmq-streams-connector-spark41</it.connector.artifact>
             </properties>
         </profile>

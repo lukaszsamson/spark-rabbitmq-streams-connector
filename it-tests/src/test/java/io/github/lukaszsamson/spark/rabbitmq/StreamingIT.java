@@ -771,6 +771,9 @@ class StreamingIT extends AbstractRabbitMQIT {
         // Offsets need not be contiguous across the restart: storing the broker offset in
         // phase 1 appends a tracking chunk that takes an offset of its own.
         assertThat(offsets.get(49)).isGreaterThanOrEqualTo(49L);
+        // The resumed run's only batch is never passed to commit(); stop() must still
+        // advance the broker-stored offset from the checkpoint.
+        assertThat(queryStoredOffset(consumerName, sourceStream)).isEqualTo(offsets.get(49));
     }
 
     @Test

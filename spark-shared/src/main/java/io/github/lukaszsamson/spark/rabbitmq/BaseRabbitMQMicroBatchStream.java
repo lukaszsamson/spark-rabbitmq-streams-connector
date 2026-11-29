@@ -2525,13 +2525,23 @@ class BaseRabbitMQMicroBatchStream
     }
 
     private Map<String, Long> resolveStopPersistenceOffsets() {
+        // Spark calls commit() for batch N only while constructing batch N+1, so the
+        // last completed batch of a query is never passed to commit(). Its offsets
+        // are only in the checkpoint's commit log, which therefore has to be
+        // consulted even when commit() was called; take the furthest of the two.
         Map<String, Long> committed = lastCommittedEndOffsets;
-        if (committed != null && !committed.isEmpty()) {
+        Map<String, Long> fromCheckpoint = loadCommittedOffsetsFromCheckpoint();
+        boolean hasCommitted = committed != null && !committed.isEmpty();
+        boolean hasCheckpoint = fromCheckpoint != null && !fromCheckpoint.isEmpty();
+        if (hasCommitted && hasCheckpoint) {
+            Map<String, Long> merged = new LinkedHashMap<>(committed);
+            fromCheckpoint.forEach((stream, offset) -> merged.merge(stream, offset, Math::max));
+            return merged;
+        }
+        if (hasCommitted) {
             return committed;
         }
-
-        Map<String, Long> fromCheckpoint = loadCommittedOffsetsFromCheckpoint();
-        if (fromCheckpoint != null && !fromCheckpoint.isEmpty()) {
+        if (hasCheckpoint) {
             return fromCheckpoint;
         }
         if (shouldPersistCachedConsumedOffsetsOnStop()) {

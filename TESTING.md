@@ -49,7 +49,7 @@ Integration tests live in the `it-tests` module. They use [Testcontainers](https
 
 ### Running
 
-By default, integration tests run against Spark 4.1:
+By default, integration tests run against Spark 4.3:
 
 ```bash
 mvn verify -pl it-tests -am

@@ -2000,8 +2000,37 @@ class RabbitMQMicroBatchStreamTest {
             assertThat(env.recordedOffsets).isEmpty();
         }
 
+        @Test
+        void stopPrefersCheckpointWhenItIsAheadOfLastCommit() throws Exception {
+            // Spark never calls commit() for the final batch; only the checkpoint has it.
+            OffsetTrackingEnvironment env = stopWithCheckpoint("0", List.of(
+                    "v1",
+                    "{\"batchWatermarkMs\":0,\"batchTimestampMs\":0,\"conf\":{}}",
+                    "{\"test-stream\":51}"),
+                    Map.of("test-stream", 30L));
+
+            assertThat(env.recordedOffsets).containsExactly(Map.entry("test-stream", 50L));
+        }
+
+        @Test
+        void stopKeepsLastCommitWhenCheckpointIsBehind() throws Exception {
+            OffsetTrackingEnvironment env = stopWithCheckpoint("0", List.of(
+                    "v1",
+                    "{\"batchWatermarkMs\":0,\"batchTimestampMs\":0,\"conf\":{}}",
+                    "{\"test-stream\":11}"),
+                    Map.of("test-stream", 30L));
+
+            assertThat(env.recordedOffsets).containsExactly(Map.entry("test-stream", 29L));
+        }
+
         private OffsetTrackingEnvironment stopWithCheckpoint(
                 String sourceDirName, List<String> offsetLogLines) throws Exception {
+            return stopWithCheckpoint(sourceDirName, offsetLogLines, null);
+        }
+
+        private OffsetTrackingEnvironment stopWithCheckpoint(
+                String sourceDirName, List<String> offsetLogLines,
+                Map<String, Long> lastCommitted) throws Exception {
             Map<String, String> opts = new LinkedHashMap<>();
             opts.put("endpoints", "localhost:5552");
             opts.put("stream", "test-stream");
@@ -2020,6 +2049,9 @@ class RabbitMQMicroBatchStreamTest {
             OffsetTrackingEnvironment env = new OffsetTrackingEnvironment();
             setPrivateField(stream, "environment", env);
             setPrivateField(stream, "streams", List.of("test-stream"));
+            if (lastCommitted != null) {
+                setPrivateField(stream, "lastCommittedEndOffsets", new LinkedHashMap<>(lastCommitted));
+            }
 
             stream.stop();
             return env;
