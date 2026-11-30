@@ -8,8 +8,10 @@ import java.io.IOException;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Spark 4.1 partition reader that extends the shared base with
+ * Spark 4.1+ partition reader that extends the shared base with
  * {@link SupportsRealTimeRead} support for real-time streaming mode.
+ *
+ * <p>The same source is compiled for the Spark 4.1, 4.2 and 4.3 artifacts.
  *
  * <p>All core push-to-pull bridge logic, consumer lifecycle management,
  * filtering, and metrics are inherited from {@link BaseRabbitMQPartitionReader}.
@@ -32,6 +34,23 @@ final class RabbitMQPartitionReader extends BaseRabbitMQPartitionReader
         long nextFromObserved = observed >= 0 ? observed + 1 : startOffset;
         long nextOffset = Math.max(nextFromEmitted, nextFromObserved);
         return new RabbitMQPartitionOffset(stream, nextOffset);
+    }
+
+    /**
+     * Engine entry point on Spark 4.2+, where real-time scans call
+     * {@code nextWithTimeout(startTimeMs, timeoutMs)}.
+     *
+     * <p>Spark 4.2.0 declares this overload abstract (and has no one-argument
+     * overload), Spark 4.2.1+ and 4.3 make it a default method delegating to the
+     * one-argument overload, and Spark 4.1 does not have it at all. Declaring it
+     * here without {@code @Override} keeps one source working on all of them.
+     *
+     * <p>{@code startTimeMs} is a reading of Spark's internal low-latency clock.
+     * This reader measures its wait against {@link System#nanoTime()}, so only the
+     * timeout is used.
+     */
+    public RecordStatus nextWithTimeout(Long startTimeMs, Long timeoutMs) throws IOException {
+        return nextWithTimeout(timeoutMs);
     }
 
     @Override

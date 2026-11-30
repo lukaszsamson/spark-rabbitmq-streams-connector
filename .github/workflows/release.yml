@@ -43,7 +43,7 @@ jobs:
     needs: build-and-test
     strategy:
       matrix:
-        spark_profile: [ 'spark35', 'spark35-scala212', 'spark40', 'spark41' ]
+        spark_profile: [ 'spark35', 'spark35-scala212', 'spark40', 'spark41', 'spark42', 'spark43' ]
     steps:
       - uses: actions/checkout@v4
 
@@ -87,7 +87,7 @@ jobs:
         run: mvn -B versions:set -DnewVersion=${{ steps.version.outputs.VERSION }} -DgenerateBackupPoms=false
 
       - name: Build and deploy with release profile
-        run: mvn -B deploy -Prelease -DskipTests -pl '!it-tests,!shared-tests,!spark35-tests,!spark35_2.12-tests,!spark40-tests,!spark41-tests'
+        run: mvn -B deploy -Prelease -DskipTests -pl '!it-tests,!shared-tests,!spark35-tests,!spark35_2.12-tests,!spark40-tests,!spark41-tests,!spark42-tests,!spark43-tests'
         env:
           MAVEN_USERNAME: ${{ secrets.OSSRH_USERNAME }}
           MAVEN_PASSWORD: ${{ secrets.OSSRH_TOKEN }}
@@ -103,6 +103,8 @@ jobs:
             spark35_2.12/target/spark-rabbitmq-streams-connector-spark35_2.12-*.jar
             spark40/target/spark-rabbitmq-streams-connector-spark40-*.jar
             spark41/target/spark-rabbitmq-streams-connector-spark41-*.jar
+            spark42/target/spark-rabbitmq-streams-connector-spark42-*.jar
+            spark43/target/spark-rabbitmq-streams-connector-spark43-*.jar
 
   recover-publish:
     if: github.event_name == 'workflow_dispatch'
@@ -179,7 +181,7 @@ jobs:
         run: mvn -B versions:set -DnewVersion=${{ steps.version.outputs.VERSION }} -DgenerateBackupPoms=false
 
       - name: Build GitHub release artifacts
-        run: mvn -B verify -Prelease -DskipTests -Dgpg.skip=true -pl '!it-tests,!shared-tests,!spark35-tests,!spark35_2.12-tests,!spark40-tests,!spark41-tests'
+        run: mvn -B verify -Prelease -DskipTests -Dgpg.skip=true -pl '!it-tests,!shared-tests,!spark35-tests,!spark35_2.12-tests,!spark40-tests,!spark41-tests,!spark42-tests,!spark43-tests'
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -192,3 +194,5 @@ jobs:
             spark35_2.12/target/spark-rabbitmq-streams-connector-spark35_2.12-*.jar
             spark40/target/spark-rabbitmq-streams-connector-spark40-*.jar
             spark41/target/spark-rabbitmq-streams-connector-spark41-*.jar
+            spark42/target/spark-rabbitmq-streams-connector-spark42-*.jar
+            spark43/target/spark-rabbitmq-streams-connector-spark43-*.jar

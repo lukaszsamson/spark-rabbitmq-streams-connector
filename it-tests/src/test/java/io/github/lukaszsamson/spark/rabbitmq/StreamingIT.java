@@ -690,6 +690,102 @@ class StreamingIT extends AbstractRabbitMQIT {
                 .isEqualTo(49L);
     }
 
+    /**
+     * Spark 4.2+ named sources ({@code DataStreamReader.name}) with source evolution
+     * enabled: the source checkpoint path is {@code sources/<name>} and, on Spark 4.3+,
+     * the offset log uses the v2 {@code sourceId:offset} layout.
+     */
+    @Test
+    void streamingNamedSourceResumesFromCheckpoint() throws Exception {
+        assertNamedSourceResumesFromCheckpoint("orders");
+    }
+
+    /** Spark accepts all-digit names; "7" must not be read as the eighth source. */
+    @Test
+    void streamingNumericNamedSourceResumesFromCheckpoint() throws Exception {
+        assertNamedSourceResumesFromCheckpoint("7");
+    }
+
+    private void assertNamedSourceResumesFromCheckpoint(String sourceName) throws Exception {
+        java.lang.reflect.Method nameMethod;
+        try {
+            nameMethod = org.apache.spark.sql.streaming.DataStreamReader.class
+                    .getMethod("name", String.class);
+        } catch (NoSuchMethodException e) {
+            nameMethod = null;
+        }
+        Assumptions.assumeTrue(nameMethod != null,
+                "DataStreamReader.name is not available in this Spark version");
+        String sourceEvolutionKey = "spark.sql.streaming.queryEvolution.enableSourceEvolution";
+        String consumerName = "it-named-source-" + System.currentTimeMillis();
+        Path outputDir = Files.createTempDirectory("spark-output-named-");
+        publishMessages(sourceStream, 30);
+        Thread.sleep(200);
+
+        spark.conf().set(sourceEvolutionKey, "true");
+        try {
+            for (int phase = 1; phase <= 2; phase++) {
+                org.apache.spark.sql.streaming.DataStreamReader reader = spark.readStream()
+                        .format("rabbitmq_streams")
+                        .option("endpoints", streamEndpoint())
+                        .option("stream", sourceStream)
+                        .option("startingOffsets", "earliest")
+                        .option("consumerName", consumerName)
+                        .option("storeBrokerOffsets", "true")
+                        .option("metadataFields", "")
+                        .option("addressResolverClass",
+                                "io.github.lukaszsamson.spark.rabbitmq.TestAddressResolver");
+                reader = (org.apache.spark.sql.streaming.DataStreamReader)
+                        nameMethod.invoke(reader, sourceName);
+
+                StreamingQuery query = reader.load()
+                        .writeStream()
+                        .format("parquet")
+                        .option("path", outputDir.toString())
+                        .option("checkpointLocation", checkpointDir.toString())
+                        .trigger(Trigger.AvailableNow())
+                        .start();
+                query.awaitTermination(120_000);
+
+                if (phase == 1) {
+                    List<String> offsetLog = Files.readAllLines(
+                            checkpointDir.resolve("offsets").resolve("0"));
+                    // Spark 4.3 writes "v2" with "orders:{...}"; Spark 4.2 keeps the
+                    // positional "v1" layout even for named sources.
+                    if ("v2".equals(offsetLog.get(0))) {
+                        assertThat(offsetLog).anyMatch(line -> line.startsWith(sourceName + ":"));
+                    } else {
+                        assertThat(offsetLog.get(0)).isEqualTo("v1");
+                        assertThat(offsetLog).anyMatch(line -> line.startsWith("{")
+                                && line.contains(sourceStream));
+                    }
+                    assertThat(queryStoredOffset(consumerName, sourceStream)).isEqualTo(29L);
+
+                    publishMessages(sourceStream, 20, "phase2-");
+                    Thread.sleep(200);
+                }
+            }
+        } finally {
+            spark.conf().unset(sourceEvolutionKey);
+        }
+
+        List<Long> offsets = spark.read().schema(MINIMAL_OUTPUT_SCHEMA)
+                .parquet(outputDir.toString())
+                .collectAsList().stream()
+                .map(row -> row.<Long>getAs("offset"))
+                .sorted()
+                .toList();
+        assertThat(offsets).hasSize(50);
+        assertThat(offsets).doesNotHaveDuplicates();
+        assertThat(offsets.get(0)).isEqualTo(0L);
+        // Offsets need not be contiguous across the restart: storing the broker offset in
+        // phase 1 appends a tracking chunk that takes an offset of its own.
+        assertThat(offsets.get(49)).isGreaterThanOrEqualTo(49L);
+        // The resumed run's only batch is never passed to commit(); stop() must still
+        // advance the broker-stored offset from the checkpoint.
+        assertThat(queryStoredOffset(consumerName, sourceStream)).isEqualTo(offsets.get(49));
+    }
+
     @Test
     void streamingWithServerSideOffsetTrackingDisabled() throws Exception {
         String consumerName = "it-consumer-disabled-" + System.currentTimeMillis();

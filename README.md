@@ -23,7 +23,7 @@ Provides a Spark DataSource V2 connector that reads from and writes to [RabbitMQ
 
 | Component | Supported versions |
 |-----------|--------------------|
-| Apache Spark | 3.5.x, 4.0.x, 4.1.x |
+| Apache Spark | 3.5.x, 4.0.x, 4.1.x, 4.2.x, 4.3.x |
 | Java | 17, 21 |
 | RabbitMQ | 3.11+ (minimum), 3.13+ (filtering), 4.0+ (superstreams improvements), 4.3+ (precise tail offsets via `committedOffset()`) |
 | rabbitmq-stream-java-client | 1.6.0 |
@@ -37,6 +37,8 @@ Provides a Spark DataSource V2 connector that reads from and writes to [RabbitMQ
 | 3.5.x | 2.12 | `spark-rabbitmq-streams-connector-spark35_2.12` |
 | 4.0.x | 2.13 | `spark-rabbitmq-streams-connector-spark40` |
 | 4.1.x | 2.13 | `spark-rabbitmq-streams-connector-spark41` |
+| 4.2.x | 2.13 | `spark-rabbitmq-streams-connector-spark42` |
+| 4.3.x | 2.13 | `spark-rabbitmq-streams-connector-spark43` |
 
 ## Quick start
 
@@ -103,9 +105,9 @@ stream.writeStream()
     .start();
 ```
 
-### Real-time mode (Spark 4.1 only)
+### Real-time mode (Spark 4.1+)
 
-The `spark-rabbitmq-streams-connector-spark41` artifact implements Spark's `SupportsRealTimeMode` interface, enabling low-latency Structured Streaming reads via Spark's experimental real-time mode API. Select `Trigger.RealTime(...)` explicitly; the default trigger remains micro-batch even when the source supports real-time mode.
+The `spark41`, `spark42` and `spark43` artifacts implement Spark's `SupportsRealTimeMode` interface, enabling low-latency Structured Streaming reads via Spark's real-time mode API (experimental in Spark 4.1, stable since 4.2). Select `Trigger.RealTime(...)` explicitly; the default trigger remains micro-batch even when the source supports real-time mode.
 
 ```java
 Dataset<Row> stream = spark.readStream()
@@ -124,10 +126,22 @@ StreamingQuery query = stream.writeStream()
 
 **Constraints** (enforced at runtime — the reader throws if violated):
 
-- Spark 4.1 only; not available in the Spark 3.5 or 4.0 artifacts.
+- Spark 4.1 and later; not available in the Spark 3.5 or 4.0 artifacts.
 - The following source options are **not supported** in real-time mode: `minPartitions`, `maxRecordsPerPartition`, `maxRecordsPerTrigger`, `maxBytesPerTrigger`, `minOffsetsPerTrigger`, `maxWaitMs`.
 - Use `pollTimeoutMs` to control how long each pull waits for messages.
 - Delivery semantics are at-least-once, matching the micro-batch source.
+
+**Stateful queries (Spark 4.3+).** Spark 4.3 runs streaming aggregation, `dropDuplicates` and `transformWithState` in real-time mode. These work with the RabbitMQ source without extra connector options; Spark's own requirements apply (RocksDB state store, enough task slots for the source and shuffle stages to run concurrently).
+
+**Writing to RabbitMQ in real-time mode.** Spark only allows its built-in sinks (console, memory, foreach, Kafka) in real-time mode. To use the RabbitMQ sink you must opt out of Spark's checks yourself:
+
+- Set `spark.sql.streaming.realTimeMode.allowlistCheck=false` on the session.
+- On Spark 4.3+, also set `.option("asyncProgressTrackingEnabled", "false")` on `writeStream()`. Spark 4.3 enables async progress tracking by default for stateless real-time queries and rejects any sink outside its built-in list with `Sink ... does not support async progress tracking`.
+
+**Named sources (Spark 4.2+).** Sources named with `DataStreamReader.name(...)` under `spark.sql.streaming.queryEvolution.enableSourceEvolution=true` are supported, including the `sourceId:offset` (v2) offset log that Spark 4.3 uses for them. Two limits apply:
+
+- On Spark 4.2 the offset log stays positional even for named sources. Stop-time broker offset reporting (`storeBrokerOffsets`) and the checkpoint fallback for newly discovered superstream partitions then work only for single-source queries; with several named sources they are skipped, because a log entry cannot be attributed to a source by name. Query recovery itself is unaffected.
+- A named query started on Spark 4.2 cannot resume its checkpoint on Spark 4.3 with source evolution still enabled. Spark rejects it with `STREAMING_QUERY_EVOLUTION_ERROR.CANNOT_ENABLE_ON_EXISTING_CHECKPOINT` before the connector is involved. Start such a query from a new checkpoint on 4.3.
 
 ## Data model
 
@@ -449,6 +463,8 @@ All extension classes must have a public no-arg constructor.
 mvn -q -DskipTests package
 
 # Build for a specific Spark version
+mvn -q -DskipTests package -Pspark43
+mvn -q -DskipTests package -Pspark42
 mvn -q -DskipTests package -Pspark41
 mvn -q -DskipTests package -Pspark40
 mvn -q -DskipTests package -Pspark35
@@ -466,6 +482,8 @@ mvn verify -pl it-tests -am -Pspark35
 mvn verify -pl it-tests -am -Pspark35-scala212
 mvn verify -pl it-tests -am -Pspark40
 mvn verify -pl it-tests -am -Pspark41
+mvn verify -pl it-tests -am -Pspark42
+mvn verify -pl it-tests -am -Pspark43
 
 # All tests
 mvn verify

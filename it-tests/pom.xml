@@ -15,8 +15,8 @@
     <description>Integration tests for RabbitMQ Streams Spark connector</description>
 
     <properties>
-        <spark.version>${spark41.version}</spark.version>
-        <it.connector.artifact>spark-rabbitmq-streams-connector-spark41</it.connector.artifact>
+        <spark.version>${spark43.version}</spark.version>
+        <it.connector.artifact>spark-rabbitmq-streams-connector-spark43</it.connector.artifact>
         <!-- Skip install/deploy for test-only module -->
         <maven.install.skip>true</maven.install.skip>
         <maven.deploy.skip>true</maven.deploy.skip>
@@ -108,6 +108,20 @@
             <properties>
                 <spark.version>${spark41.version}</spark.version>
                 <it.connector.artifact>spark-rabbitmq-streams-connector-spark41</it.connector.artifact>
+            </properties>
+        </profile>
+        <profile>
+            <id>spark42</id>
+            <properties>
+                <spark.version>${spark42.version}</spark.version>
+                <it.connector.artifact>spark-rabbitmq-streams-connector-spark42</it.connector.artifact>
+            </properties>
+        </profile>
+        <profile>
+            <id>spark43</id>
+            <properties>
+                <spark.version>${spark43.version}</spark.version>
+                <it.connector.artifact>spark-rabbitmq-streams-connector-spark43</it.connector.artifact>
             </properties>
         </profile>
     </profiles>

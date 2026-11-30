@@ -1942,6 +1942,136 @@ class RabbitMQMicroBatchStreamTest {
         }
 
         @Test
+        void stopCheckpointFallbackReadsNamedSourceFromV2OffsetsLog() throws Exception {
+            // Spark 4.3+ named sources: sources/<name> and "sourceId:offset" lines in any order.
+            OffsetTrackingEnvironment env = stopWithCheckpoint("orders", List.of(
+                    "v2",
+                    "{\"batchWatermarkMs\":0,\"batchTimestampMs\":0,\"conf\":{}}",
+                    "payments:{\"other-stream\":7}",
+                    "orders_archive:{\"test-stream\":99}",
+                    "orders:{\"test-stream\":11}"));
+
+            assertThat(env.recordedOffsets).containsExactly(Map.entry("test-stream", 10L));
+        }
+
+        @Test
+        void stopCheckpointFallbackReadsPositionalSourceFromV2OffsetsLog() throws Exception {
+            // spark.sql.streaming.offsetLog.formatVersion=2 without named sources.
+            OffsetTrackingEnvironment env = stopWithCheckpoint("1", List.of(
+                    "v2",
+                    "{\"batchWatermarkMs\":0,\"batchTimestampMs\":0,\"conf\":{}}",
+                    "1:{\"test-stream\":11}",
+                    "0:{\"other-stream\":7}"));
+
+            assertThat(env.recordedOffsets).containsExactly(Map.entry("test-stream", 10L));
+        }
+
+        @Test
+        void stopCheckpointFallbackIgnoresV2OffsetsLogWithoutThisSource() throws Exception {
+            OffsetTrackingEnvironment env = stopWithCheckpoint("orders", List.of(
+                    "v2",
+                    "{\"batchWatermarkMs\":0,\"batchTimestampMs\":0,\"conf\":{}}",
+                    "payments:{\"test-stream\":11}",
+                    "orders:-"));
+
+            assertThat(env.recordedOffsets).isEmpty();
+        }
+
+        @Test
+        void stopCheckpointFallbackReadsSingleNamedSourceFromPositionalOffsetsLog() throws Exception {
+            // Spark 4.2 names the source directory but keeps the positional v1 log.
+            OffsetTrackingEnvironment env = stopWithCheckpoint("orders", List.of(
+                    "v1",
+                    "{\"batchWatermarkMs\":0,\"batchTimestampMs\":0,\"conf\":{}}",
+                    "{\"test-stream\":11}"));
+
+            assertThat(env.recordedOffsets).containsExactly(Map.entry("test-stream", 10L));
+        }
+
+        @Test
+        void stopCheckpointFallbackReadsSingleNumericNamedSourceFromPositionalOffsetsLog()
+                throws Exception {
+            // "7" is a legal source name; it is not the eighth source.
+            OffsetTrackingEnvironment env = stopWithCheckpoint("7", List.of(
+                    "v1",
+                    "{\"batchWatermarkMs\":0,\"batchTimestampMs\":0,\"conf\":{}}",
+                    "{\"test-stream\":11}"));
+
+            assertThat(env.recordedOffsets).containsExactly(Map.entry("test-stream", 10L));
+        }
+
+        @Test
+        void stopCheckpointFallbackSkipsNamedSourceInMultiSourcePositionalOffsetsLog()
+                throws Exception {
+            // Only one entry mentions this source's stream, but that does not prove it is
+            // this source's entry, so nothing may be taken from the log.
+            OffsetTrackingEnvironment env = stopWithCheckpoint("orders", List.of(
+                    "v1",
+                    "{\"batchWatermarkMs\":0,\"batchTimestampMs\":0,\"conf\":{}}",
+                    "{\"other-stream\":7}",
+                    "{\"test-stream\":11}"));
+
+            assertThat(env.recordedOffsets).isEmpty();
+        }
+
+        @Test
+        void stopPrefersCheckpointWhenItIsAheadOfLastCommit() throws Exception {
+            // Spark never calls commit() for the final batch; only the checkpoint has it.
+            OffsetTrackingEnvironment env = stopWithCheckpoint("0", List.of(
+                    "v1",
+                    "{\"batchWatermarkMs\":0,\"batchTimestampMs\":0,\"conf\":{}}",
+                    "{\"test-stream\":51}"),
+                    Map.of("test-stream", 30L));
+
+            assertThat(env.recordedOffsets).containsExactly(Map.entry("test-stream", 50L));
+        }
+
+        @Test
+        void stopKeepsLastCommitWhenCheckpointIsBehind() throws Exception {
+            OffsetTrackingEnvironment env = stopWithCheckpoint("0", List.of(
+                    "v1",
+                    "{\"batchWatermarkMs\":0,\"batchTimestampMs\":0,\"conf\":{}}",
+                    "{\"test-stream\":11}"),
+                    Map.of("test-stream", 30L));
+
+            assertThat(env.recordedOffsets).containsExactly(Map.entry("test-stream", 29L));
+        }
+
+        private OffsetTrackingEnvironment stopWithCheckpoint(
+                String sourceDirName, List<String> offsetLogLines) throws Exception {
+            return stopWithCheckpoint(sourceDirName, offsetLogLines, null);
+        }
+
+        private OffsetTrackingEnvironment stopWithCheckpoint(
+                String sourceDirName, List<String> offsetLogLines,
+                Map<String, Long> lastCommitted) throws Exception {
+            Map<String, String> opts = new LinkedHashMap<>();
+            opts.put("endpoints", "localhost:5552");
+            opts.put("stream", "test-stream");
+
+            Path queryCheckpoint = Files.createTempDirectory("rmq-checkpoint-");
+            Files.createDirectories(queryCheckpoint.resolve("commits"));
+            Files.createDirectories(queryCheckpoint.resolve("offsets"));
+            Files.createDirectories(queryCheckpoint.resolve("sources").resolve(sourceDirName));
+            Files.writeString(queryCheckpoint.resolve("commits").resolve("0"), "", StandardCharsets.UTF_8);
+            Files.write(queryCheckpoint.resolve("offsets").resolve("0"), offsetLogLines,
+                    StandardCharsets.UTF_8);
+
+            RabbitMQMicroBatchStream stream = createStream(
+                    new ConnectorOptions(opts),
+                    queryCheckpoint.resolve("sources").resolve(sourceDirName).toString());
+            OffsetTrackingEnvironment env = new OffsetTrackingEnvironment();
+            setPrivateField(stream, "environment", env);
+            setPrivateField(stream, "streams", List.of("test-stream"));
+            if (lastCommitted != null) {
+                setPrivateField(stream, "lastCommittedEndOffsets", new LinkedHashMap<>(lastCommitted));
+            }
+
+            stream.stop();
+            return env;
+        }
+
+        @Test
         void stopDoesNotPersistAvailableNowPlannedOffsetsWhenCommitNotCalled() throws Exception {
             Map<String, String> opts = new LinkedHashMap<>();
             opts.put("endpoints", "localhost:5552");
