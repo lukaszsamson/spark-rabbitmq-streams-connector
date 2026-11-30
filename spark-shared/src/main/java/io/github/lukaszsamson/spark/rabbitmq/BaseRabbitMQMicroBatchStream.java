@@ -1866,7 +1866,7 @@ class BaseRabbitMQMicroBatchStream
     private long resolveLatestStartingOffset(String stream) {
         Environment env = getEnvironment();
         try {
-            StreamStats stats = env.queryStreamStats(stream);
+            StreamStats stats = StreamStatsResolver.query(env, stream);
             stats.firstOffset();
             latestStartedOnEmptyStreams.remove(stream);
             // Prefer the exact last-message probe when it succeeds. Stats can lag fresh
@@ -2073,7 +2073,7 @@ class BaseRabbitMQMicroBatchStream
         Environment env = getEnvironment();
         StreamStats stats;
         try {
-            stats = env.queryStreamStats(stream);
+            stats = StreamStatsResolver.query(env, stream);
         } catch (com.rabbitmq.stream.StreamDoesNotExistException e) {
             throw new IllegalStateException(
                     "Stream '" + stream + "' does not exist. "
@@ -2178,7 +2178,7 @@ class BaseRabbitMQMicroBatchStream
      */
     private long resolveFirstAvailable(String stream) {
         try {
-            StreamStats stats = getEnvironment().queryStreamStats(stream);
+            StreamStats stats = StreamStatsResolver.query(getEnvironment(), stream);
             return stats.firstOffset();
         } catch (NoOffsetException e) {
             return 0;

@@ -58,7 +58,7 @@
         <maven.compiler.release>17</maven.compiler.release>
 
         <!-- Dependency versions -->
-        <rabbitmq.stream.client.version>1.6.0</rabbitmq.stream.client.version>
+        <rabbitmq.stream.client.version>1.13.1</rabbitmq.stream.client.version>
         <spark35.version>3.5.8</spark35.version>
         <spark40.version>4.0.2</spark40.version>
         <spark41.version>4.1.1</spark41.version>
@@ -341,6 +341,14 @@
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-surefire-plugin</artifactId>
                     <version>${maven-surefire-plugin.version}</version>
+                    <configuration>
+                        <systemPropertyVariables>
+                            <!-- Unit-test fakes report identical first/committed offsets as a
+                                 shorthand; keep that from being read as a stream that needs
+                                 the initial-offset probe. StreamStatsResolverTest enables it. -->
+                            <rabbitmq.streams.connector.initialOffsetDetection>false</rabbitmq.streams.connector.initialOffsetDetection>
+                        </systemPropertyVariables>
+                    </configuration>
                 </plugin>
                 <plugin>
                     <groupId>org.apache.maven.plugins</groupId>

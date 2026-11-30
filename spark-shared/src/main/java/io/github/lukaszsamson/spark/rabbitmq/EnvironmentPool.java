@@ -72,7 +72,21 @@ final class EnvironmentPool {
             String nettyChannelCustomizer,
             String nettyBootstrapCustomizer,
             String compressionCodecFactoryClass,
-            long environmentIdleTimeoutMs
+            long environmentIdleTimeoutMs,
+            Integer requestedMaxFrameSize,
+            Integer maxFrameSizeBeforeAuthentication,
+            Integer maxUncompressedSubEntryBatchSize,
+            Integer maxUncompressedSizePerChunk,
+            ConnectorOptions.SaslMechanism saslMechanism,
+            String oauth2TokenEndpointUri,
+            String oauth2ClientId,
+            String oauth2ClientSecretFingerprint,
+            String oauth2GrantType,
+            java.util.Map<String, String> oauth2ParameterFingerprints,
+            String oauth2TlsTruststore,
+            String oauth2TlsTruststorePasswordFingerprint,
+            java.util.List<String> oauth2TlsCiphers,
+            java.util.List<String> oauth2TlsNamedGroups
     ) {
         static EnvironmentKey from(ConnectorOptions options) {
             return new EnvironmentKey(
@@ -108,8 +122,30 @@ final class EnvironmentPool {
                     options.getNettyChannelCustomizer(),
                     options.getNettyBootstrapCustomizer(),
                     options.getCompressionCodecFactoryClass(),
-                    options.getEnvironmentIdleTimeoutMs()
+                    options.getEnvironmentIdleTimeoutMs(),
+                    options.getRequestedMaxFrameSize(),
+                    options.getMaxFrameSizeBeforeAuthentication(),
+                    options.getMaxUncompressedSubEntryBatchSize(),
+                    options.getMaxUncompressedSizePerChunk(),
+                    options.getSaslMechanism(),
+                    options.getOAuth2TokenEndpointUri(),
+                    options.getOAuth2ClientId(),
+                    fingerprintSecret(options.getOAuth2ClientSecret()),
+                    options.getOAuth2GrantType(),
+                    fingerprintValues(options.getOAuth2Parameters()),
+                    options.getOAuth2TlsTruststore(),
+                    fingerprintSecret(options.getOAuth2TlsTruststorePassword()),
+                    options.getOAuth2TlsCiphers(),
+                    options.getOAuth2TlsNamedGroups()
             );
+        }
+
+        /** Token-request parameters may carry credentials; key on fingerprints only. */
+        private static java.util.Map<String, String> fingerprintValues(
+                java.util.Map<String, String> values) {
+            java.util.Map<String, String> out = new java.util.TreeMap<>();
+            values.forEach((name, value) -> out.put(name, fingerprintSecret(value)));
+            return java.util.Collections.unmodifiableMap(out);
         }
 
         private static String fingerprintSecret(String secret) {

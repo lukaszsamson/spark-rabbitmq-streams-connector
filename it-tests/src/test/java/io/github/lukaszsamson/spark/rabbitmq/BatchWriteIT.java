@@ -111,7 +111,10 @@ class BatchWriteIT extends AbstractRabbitMQIT {
                             .containsAnyOf("Timed out waiting for publisher confirms",
                                     "Error when establishing stream connection",
                                     "Locator not available",
-                                    "Connection is closed"));
+                                    "Connection is closed",
+                                    // stream-client 1.12+ reports a connection the stopped
+                                    // broker closes during the handshake this way.
+                                    "ClosedChannelException"));
         } finally {
             startRabbitMqApp();
         }
@@ -119,47 +122,109 @@ class BatchWriteIT extends AbstractRabbitMQIT {
 
     // ---- IT-RETRY-002: transient broker disconnect during write ----
 
+    /** Signalled by the write task once it has handed the first rows to the producer. */
+    private static volatile java.util.concurrent.CountDownLatch midWrite;
+    /** Released by the test once the broker is down; the write task waits on it. */
+    private static volatile java.util.concurrent.CountDownLatch brokerDown;
+
+    /**
+     * The broker goes down while a write task holds an open producer. A gate in the row
+     * pipeline pins the outage to the middle of the write: the task publishes the first
+     * rows, parks, and resumes while the broker is still down. Without the gate the 30 rows
+     * are published in a few milliseconds and the outage lands after the write (nothing
+     * tested) or before the task starts (a different scenario).
+     *
+     * <p>The client rejects a send on a producer that is recovering
+     * ({@code CODE_PRODUCER_NOT_AVAILABLE}, 10002) instead of queueing it, so the task fails;
+     * {@code retryOnRecovery} only re-publishes messages that were already in flight. Recovery
+     * is Spark's job: the retried write, once the broker is back, delivers every row.
+     */
     @Test
-    void batchWriteRecoversAfterBrokerRestart() throws Exception {
+    void batchWriteFailsDuringBrokerOutageAndRetryDeliversAllRows() throws Exception {
+        int total = 30;
+        int beforeOutage = 10;
         StructType schema = new StructType()
                 .add("value", DataTypes.BinaryType, false);
 
         List<Row> data = new ArrayList<>();
-        for (int i = 0; i < 30; i++) {
+        for (int i = 0; i < total; i++) {
             data.add(RowFactory.create(("retry-" + i).getBytes()));
         }
 
-        Dataset<Row> df = spark.createDataFrame(data, schema);
+        midWrite = new java.util.concurrent.CountDownLatch(1);
+        brokerDown = new java.util.concurrent.CountDownLatch(1);
+        String gateValue = "retry-" + beforeOutage;
+        org.apache.spark.sql.expressions.UserDefinedFunction gate = org.apache.spark.sql.functions.udf(
+                (org.apache.spark.sql.api.java.UDF1<byte[], byte[]>) value -> {
+                    if (gateValue.equals(new String(value))) {
+                        midWrite.countDown();
+                        if (!brokerDown.await(120, java.util.concurrent.TimeUnit.SECONDS)) {
+                            throw new IllegalStateException("broker outage not signalled");
+                        }
+                    }
+                    return value;
+                }, DataTypes.BinaryType).asNondeterministic();
+
+        // One partition, rows in order, gate evaluated row by row inside the write task.
+        Dataset<Row> df = spark.createDataFrame(data, schema)
+                .coalesce(1)
+                .select(gate.apply(org.apache.spark.sql.functions.col("value")).as("value"));
 
         java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
-        java.util.concurrent.Future<?> stopper = executor.submit(() -> {
-            Thread.sleep(200);
-            stopRabbitMqApp();
-            Thread.sleep(800);
-            startRabbitMqApp();
-            return null;
-        });
-
+        boolean brokerStopped = false;
         try {
-            df.write()
-                    .format("rabbitmq_streams")
-                    .mode("append")
-                    .option("endpoints", streamEndpoint())
-                    .option("stream", stream)
-                    .option("retryOnRecovery", "true")
-                    .option("publisherConfirmTimeoutMs", "5000")
-                    .option("enqueueTimeoutMs", "500")
-                    .option("maxInFlight", "5")
-                    .option("addressResolverClass",
-                            "io.github.lukaszsamson.spark.rabbitmq.TestAddressResolver")
-                    .save();
+            java.util.concurrent.Future<?> write = executor.submit(() -> {
+                writeWithRecoveryOptions(df);
+                return null;
+            });
+
+            assertThat(midWrite.await(60, java.util.concurrent.TimeUnit.SECONDS))
+                    .as("write task reached the gate").isTrue();
+            // The producer is open and the first rows are on the broker.
+            assertThat(consumeMessages(stream, beforeOutage)).hasSize(beforeOutage);
+
+            stopRabbitMqApp();
+            brokerStopped = true;
+            brokerDown.countDown();
+
+            assertThatThrownBy(() -> write.get(120, java.util.concurrent.TimeUnit.SECONDS))
+                    .hasStackTraceContaining("Message confirmation failed with code 10002");
         } finally {
-            stopper.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            brokerDown.countDown();
             executor.shutdownNow();
+            if (brokerStopped) {
+                startRabbitMqApp();
+            }
         }
 
-        List<Message> messages = consumeMessages(stream, 30);
-        assertThat(messages).hasSize(30);
+        // What a Spark task retry does once the broker is back.
+        writeWithRecoveryOptions(spark.createDataFrame(data, schema).coalesce(1));
+
+        List<String> values = consumeMessages(stream, total + beforeOutage).stream()
+                .map(m -> new String(m.getBodyAsBinary()))
+                .distinct()
+                .collect(Collectors.toList());
+        List<String> expected = new ArrayList<>();
+        for (int i = 0; i < total; i++) {
+            expected.add("retry-" + i);
+        }
+        // At-least-once: the rows published before the outage are duplicated, none is lost.
+        assertThat(values).containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    private void writeWithRecoveryOptions(Dataset<Row> df) {
+        df.write()
+                .format("rabbitmq_streams")
+                .mode("append")
+                .option("endpoints", streamEndpoint())
+                .option("stream", stream)
+                .option("retryOnRecovery", "true")
+                .option("publisherConfirmTimeoutMs", "30000")
+                .option("enqueueTimeoutMs", "30000")
+                .option("maxInFlight", "5")
+                .option("addressResolverClass",
+                        "io.github.lukaszsamson.spark.rabbitmq.TestAddressResolver")
+                .save();
     }
 
     @Test
