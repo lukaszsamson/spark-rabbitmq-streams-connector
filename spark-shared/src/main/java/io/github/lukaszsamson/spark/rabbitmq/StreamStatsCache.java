@@ -74,7 +74,7 @@ final class StreamStatsCache {
     private static StreamStats loadWithRetry(Environment env, String stream) {
         for (int attempt = 0; ; attempt++) {
             try {
-                return capture(env.queryStreamStats(stream));
+                return capture(StreamStatsResolver.query(env, stream));
             } catch (StreamDoesNotExistException | StreamNotAvailableException e) {
                 // These are topology/data-loss outcomes, not transient locator failures.
                 // The caller applies failOnDataLoss semantics to them.

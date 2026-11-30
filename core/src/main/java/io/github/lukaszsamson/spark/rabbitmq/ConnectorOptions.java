@@ -125,7 +125,30 @@ public final class ConnectorOptions implements Serializable {
     // Resource management
     public static final String ENVIRONMENT_IDLE_TIMEOUT_MS = "environmentIdleTimeoutMs";
 
+    // Frame and decompression limits
+    public static final String REQUESTED_MAX_FRAME_SIZE = "requestedMaxFrameSize";
+    public static final String MAX_FRAME_SIZE_BEFORE_AUTHENTICATION =
+            "maxFrameSizeBeforeAuthentication";
+    public static final String MAX_UNCOMPRESSED_SUB_ENTRY_BATCH_SIZE =
+            "maxUncompressedSubEntryBatchSize";
+    public static final String MAX_UNCOMPRESSED_SIZE_PER_CHUNK = "maxUncompressedSizePerChunk";
+
+    // Authentication
+    public static final String SASL_MECHANISM = "saslMechanism";
+    public static final String OAUTH2_TOKEN_ENDPOINT_URI = "oauth2.tokenEndpointUri";
+    public static final String OAUTH2_CLIENT_ID = "oauth2.clientId";
+    public static final String OAUTH2_CLIENT_SECRET = "oauth2.clientSecret";
+    public static final String OAUTH2_GRANT_TYPE = "oauth2.grantType";
+    /** Prefix for extra token request parameters, e.g. {@code oauth2.parameter.scope}. */
+    public static final String OAUTH2_PARAMETER_PREFIX = "oauth2.parameter.";
+    public static final String OAUTH2_TLS_TRUSTSTORE = "oauth2.tls.truststore";
+    public static final String OAUTH2_TLS_TRUSTSTORE_PASSWORD = "oauth2.tls.truststorePassword";
+    public static final String OAUTH2_TLS_CIPHERS = "oauth2.tls.ciphers";
+    public static final String OAUTH2_TLS_NAMED_GROUPS = "oauth2.tls.namedGroups";
+
     private static final Set<String> SENSITIVE_OPTION_KEYS = Set.of(
+            OAUTH2_CLIENT_SECRET.toLowerCase(Locale.ROOT),
+            OAUTH2_TLS_TRUSTSTORE_PASSWORD.toLowerCase(Locale.ROOT),
             PASSWORD.toLowerCase(Locale.ROOT),
             TLS_TRUSTSTORE_PASSWORD.toLowerCase(Locale.ROOT),
             TLS_KEYSTORE_PASSWORD.toLowerCase(Locale.ROOT));
@@ -256,6 +279,27 @@ public final class ConnectorOptions implements Serializable {
     // Resource management
     private final long environmentIdleTimeoutMs;
 
+    // Frame and decompression limits
+    private final Integer requestedMaxFrameSize;
+    private final Integer maxFrameSizeBeforeAuthentication;
+    private final Integer maxUncompressedSubEntryBatchSize;
+    private final Integer maxUncompressedSizePerChunk;
+
+    // Authentication
+    private final SaslMechanism saslMechanism;
+    private final String oauth2TokenEndpointUri;
+    private final String oauth2ClientId;
+    private final String oauth2ClientSecret;
+    private final String oauth2GrantType;
+    private final Map<String, String> oauth2Parameters;
+    private final String oauth2TlsTruststore;
+    private final String oauth2TlsTruststorePassword;
+    private final List<String> oauth2TlsCiphers;
+    private final List<String> oauth2TlsNamedGroups;
+
+    /** SASL mechanism used to authenticate with the broker. */
+    public enum SaslMechanism { PLAIN, EXTERNAL, ANONYMOUS }
+
     /**
      * Parse connector options from the raw option map.
      *
@@ -384,6 +428,25 @@ public final class ConnectorOptions implements Serializable {
         // Resource management
         this.environmentIdleTimeoutMs = getLongPrimitive(options, ENVIRONMENT_IDLE_TIMEOUT_MS,
                 DEFAULT_ENVIRONMENT_IDLE_TIMEOUT_MS);
+
+        this.requestedMaxFrameSize = getInteger(options, REQUESTED_MAX_FRAME_SIZE);
+        this.maxFrameSizeBeforeAuthentication =
+                getInteger(options, MAX_FRAME_SIZE_BEFORE_AUTHENTICATION);
+        this.maxUncompressedSubEntryBatchSize =
+                getInteger(options, MAX_UNCOMPRESSED_SUB_ENTRY_BATCH_SIZE);
+        this.maxUncompressedSizePerChunk = getInteger(options, MAX_UNCOMPRESSED_SIZE_PER_CHUNK);
+
+        this.saslMechanism = parseSaslMechanism(getString(options, SASL_MECHANISM));
+        this.oauth2TokenEndpointUri = getString(options, OAUTH2_TOKEN_ENDPOINT_URI);
+        this.oauth2ClientId = getString(options, OAUTH2_CLIENT_ID);
+        this.oauth2ClientSecret = getString(options, OAUTH2_CLIENT_SECRET);
+        this.oauth2GrantType = getString(options, OAUTH2_GRANT_TYPE);
+        this.oauth2Parameters = parseOAuth2Parameters(this.normalizedOptions);
+        this.oauth2TlsTruststore = getString(options, OAUTH2_TLS_TRUSTSTORE);
+        this.oauth2TlsTruststorePassword = getString(options, OAUTH2_TLS_TRUSTSTORE_PASSWORD);
+        this.oauth2TlsCiphers = parseCommaSeparated(getString(options, OAUTH2_TLS_CIPHERS));
+        this.oauth2TlsNamedGroups =
+                parseCommaSeparated(getString(options, OAUTH2_TLS_NAMED_GROUPS));
     }
 
     /**
@@ -530,6 +593,7 @@ public final class ConnectorOptions implements Serializable {
                     "'" + REQUESTED_HEARTBEAT_SECONDS + "' must be > 0, got: " +
                             requestedHeartbeatSeconds);
         }
+        validateLimitsAndAuthentication();
         if (locatorConnectionCount != null && locatorConnectionCount <= 0) {
             throw new IllegalArgumentException(
                     "'" + LOCATOR_CONNECTION_COUNT + "' must be > 0, got: " +
@@ -951,6 +1015,23 @@ public final class ConnectorOptions implements Serializable {
     public String getEnvironmentId() { return environmentId; }
     public Long getRpcTimeoutMs() { return rpcTimeoutMs; }
     public Long getRequestedHeartbeatSeconds() { return requestedHeartbeatSeconds; }
+    public Integer getRequestedMaxFrameSize() { return requestedMaxFrameSize; }
+    public Integer getMaxFrameSizeBeforeAuthentication() { return maxFrameSizeBeforeAuthentication; }
+    public Integer getMaxUncompressedSubEntryBatchSize() { return maxUncompressedSubEntryBatchSize; }
+    public Integer getMaxUncompressedSizePerChunk() { return maxUncompressedSizePerChunk; }
+    /** Configured SASL mechanism, or {@code null} for the client default (PLAIN). */
+    public SaslMechanism getSaslMechanism() { return saslMechanism; }
+    public boolean isOAuth2Enabled() { return oauth2TokenEndpointUri != null; }
+    public String getOAuth2TokenEndpointUri() { return oauth2TokenEndpointUri; }
+    public String getOAuth2ClientId() { return oauth2ClientId; }
+    public String getOAuth2ClientSecret() { return oauth2ClientSecret; }
+    public String getOAuth2GrantType() { return oauth2GrantType; }
+    /** Extra token request parameters, keyed by (lowercased) parameter name, sorted. */
+    public Map<String, String> getOAuth2Parameters() { return oauth2Parameters; }
+    public String getOAuth2TlsTruststore() { return oauth2TlsTruststore; }
+    public String getOAuth2TlsTruststorePassword() { return oauth2TlsTruststorePassword; }
+    public List<String> getOAuth2TlsCiphers() { return oauth2TlsCiphers; }
+    public List<String> getOAuth2TlsNamedGroups() { return oauth2TlsNamedGroups; }
     public Boolean getForceReplicaForConsumers() { return forceReplicaForConsumers; }
     public Boolean getForceLeaderForProducers() { return forceLeaderForProducers; }
     public Integer getLocatorConnectionCount() { return locatorConnectionCount; }
@@ -1083,6 +1164,109 @@ public final class ConnectorOptions implements Serializable {
             return primary != null ? primary : legacy;
         }
         return primary;
+    }
+
+    private void validateLimitsAndAuthentication() {
+        requirePositive(REQUESTED_MAX_FRAME_SIZE, requestedMaxFrameSize);
+        requirePositive(MAX_FRAME_SIZE_BEFORE_AUTHENTICATION, maxFrameSizeBeforeAuthentication);
+        requirePositive(MAX_UNCOMPRESSED_SUB_ENTRY_BATCH_SIZE, maxUncompressedSubEntryBatchSize);
+        requirePositive(MAX_UNCOMPRESSED_SIZE_PER_CHUNK, maxUncompressedSizePerChunk);
+        if (maxUncompressedSubEntryBatchSize != null && maxUncompressedSizePerChunk != null
+                && maxUncompressedSubEntryBatchSize > maxUncompressedSizePerChunk) {
+            throw new IllegalArgumentException(
+                    "'" + MAX_UNCOMPRESSED_SUB_ENTRY_BATCH_SIZE + "' (" +
+                            maxUncompressedSubEntryBatchSize + ") must not exceed '" +
+                            MAX_UNCOMPRESSED_SIZE_PER_CHUNK + "' (" +
+                            maxUncompressedSizePerChunk + ")");
+        }
+
+        boolean anyOAuth2Setting = oauth2ClientId != null || oauth2ClientSecret != null
+                || oauth2GrantType != null || !oauth2Parameters.isEmpty()
+                || oauth2TlsTruststore != null || oauth2TlsTruststorePassword != null
+                || !oauth2TlsCiphers.isEmpty() || !oauth2TlsNamedGroups.isEmpty();
+        if (!isOAuth2Enabled()) {
+            if (anyOAuth2Setting) {
+                throw new IllegalArgumentException(
+                        "'oauth2.*' options require '" + OAUTH2_TOKEN_ENDPOINT_URI + "'");
+            }
+            return;
+        }
+        if (oauth2ClientId == null || oauth2ClientSecret == null) {
+            throw new IllegalArgumentException(
+                    "'" + OAUTH2_TOKEN_ENDPOINT_URI + "' requires '" + OAUTH2_CLIENT_ID +
+                            "' and '" + OAUTH2_CLIENT_SECRET + "'");
+        }
+        if (username != null || password != null) {
+            throw new IllegalArgumentException(
+                    "'" + USERNAME + "'/'" + PASSWORD + "' cannot be combined with '" +
+                            OAUTH2_TOKEN_ENDPOINT_URI + "': the token is the credential");
+        }
+        if (saslMechanism != null && saslMechanism != SaslMechanism.PLAIN) {
+            throw new IllegalArgumentException(
+                    "'" + SASL_MECHANISM + "' must be 'plain' when '" +
+                            OAUTH2_TOKEN_ENDPOINT_URI + "' is set, got: '" +
+                            saslMechanism.name().toLowerCase(Locale.ROOT) + "'");
+        }
+        java.net.URI tokenEndpoint;
+        try {
+            tokenEndpoint = new java.net.URI(oauth2TokenEndpointUri);
+        } catch (java.net.URISyntaxException e) {
+            throw new IllegalArgumentException(
+                    "'" + OAUTH2_TOKEN_ENDPOINT_URI + "' is not a valid URI", e);
+        }
+        String scheme = tokenEndpoint.getScheme() == null
+                ? "" : tokenEndpoint.getScheme().toLowerCase(Locale.ROOT);
+        if (!"https".equals(scheme) && !"http".equals(scheme)) {
+            throw new IllegalArgumentException(
+                    "'" + OAUTH2_TOKEN_ENDPOINT_URI + "' must be an http or https URI");
+        }
+        boolean tokenTlsSettings = oauth2TlsTruststore != null
+                || oauth2TlsTruststorePassword != null
+                || !oauth2TlsCiphers.isEmpty() || !oauth2TlsNamedGroups.isEmpty();
+        if (tokenTlsSettings && !"https".equals(scheme)) {
+            throw new IllegalArgumentException(
+                    "'oauth2.tls.*' options require an https '" + OAUTH2_TOKEN_ENDPOINT_URI + "'");
+        }
+        if (oauth2TlsTruststorePassword != null && oauth2TlsTruststore == null) {
+            throw new IllegalArgumentException(
+                    "'" + OAUTH2_TLS_TRUSTSTORE_PASSWORD + "' requires '" +
+                            OAUTH2_TLS_TRUSTSTORE + "'");
+        }
+        if (!oauth2TlsNamedGroups.isEmpty() && Runtime.version().feature() < 20) {
+            throw new IllegalArgumentException(
+                    "'" + OAUTH2_TLS_NAMED_GROUPS + "' requires Java 20 or later, running on Java " +
+                            Runtime.version().feature());
+        }
+    }
+
+    private static void requirePositive(String key, Integer value) {
+        if (value != null && value <= 0) {
+            throw new IllegalArgumentException("'" + key + "' must be > 0, got: " + value);
+        }
+    }
+
+    private static SaslMechanism parseSaslMechanism(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        try {
+            return SaslMechanism.valueOf(value.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException(
+                    "'" + SASL_MECHANISM + "' must be one of 'plain', 'external', 'anonymous', " +
+                            "got: '" + value + "'");
+        }
+    }
+
+    private static Map<String, String> parseOAuth2Parameters(Map<String, String> normalized) {
+        String prefix = OAUTH2_PARAMETER_PREFIX.toLowerCase(Locale.ROOT);
+        TreeMap<String, String> parameters = new TreeMap<>();
+        normalized.forEach((key, value) -> {
+            if (key.startsWith(prefix) && key.length() > prefix.length() && value != null) {
+                parameters.put(key.substring(prefix.length()), value);
+            }
+        });
+        return Collections.unmodifiableMap(parameters);
     }
 
     private static Boolean getNullableBoolean(Map<String, String> options, String key) {

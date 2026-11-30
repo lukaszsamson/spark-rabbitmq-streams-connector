@@ -72,7 +72,21 @@ final class EnvironmentPool {
             String nettyChannelCustomizer,
             String nettyBootstrapCustomizer,
             String compressionCodecFactoryClass,
-            long environmentIdleTimeoutMs
+            long environmentIdleTimeoutMs,
+            Integer requestedMaxFrameSize,
+            Integer maxFrameSizeBeforeAuthentication,
+            Integer maxUncompressedSubEntryBatchSize,
+            Integer maxUncompressedSizePerChunk,
+            ConnectorOptions.SaslMechanism saslMechanism,
+            String oauth2TokenEndpointUri,
+            String oauth2ClientId,
+            String oauth2ClientSecretFingerprint,
+            String oauth2GrantType,
+            java.util.Map<String, String> oauth2Parameters,
+            String oauth2TlsTruststore,
+            String oauth2TlsTruststorePasswordFingerprint,
+            java.util.List<String> oauth2TlsCiphers,
+            java.util.List<String> oauth2TlsNamedGroups
     ) {
         static EnvironmentKey from(ConnectorOptions options) {
             return new EnvironmentKey(
@@ -108,7 +122,21 @@ final class EnvironmentPool {
                     options.getNettyChannelCustomizer(),
                     options.getNettyBootstrapCustomizer(),
                     options.getCompressionCodecFactoryClass(),
-                    options.getEnvironmentIdleTimeoutMs()
+                    options.getEnvironmentIdleTimeoutMs(),
+                    options.getRequestedMaxFrameSize(),
+                    options.getMaxFrameSizeBeforeAuthentication(),
+                    options.getMaxUncompressedSubEntryBatchSize(),
+                    options.getMaxUncompressedSizePerChunk(),
+                    options.getSaslMechanism(),
+                    options.getOAuth2TokenEndpointUri(),
+                    options.getOAuth2ClientId(),
+                    fingerprintSecret(options.getOAuth2ClientSecret()),
+                    options.getOAuth2GrantType(),
+                    options.getOAuth2Parameters(),
+                    options.getOAuth2TlsTruststore(),
+                    fingerprintSecret(options.getOAuth2TlsTruststorePassword()),
+                    options.getOAuth2TlsCiphers(),
+                    options.getOAuth2TlsNamedGroups()
             );
         }
 
