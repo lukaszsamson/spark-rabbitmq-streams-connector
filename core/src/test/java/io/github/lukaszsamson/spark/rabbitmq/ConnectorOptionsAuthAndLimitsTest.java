@@ -236,4 +236,22 @@ class ConnectorOptionsAuthAndLimitsTest {
             assertThat(opts.getOAuth2TlsNamedGroups()).containsExactly("X25519MLKEM768");
         }
     }
+
+    @org.junit.jupiter.api.Test
+    void progressDescriptionHidesOAuth2ParametersAndUriSecrets() {
+        java.util.Map<String, String> map = new java.util.HashMap<>();
+        map.put("endpoints", "localhost:5552");
+        map.put("stream", "s");
+        map.put("oauth2.tokenEndpointUri", "https://user:pw@idp.example.com/token?client_secret=leak");
+        map.put("oauth2.clientId", "id");
+        map.put("oauth2.clientSecret", "top-secret");
+        map.put("oauth2.parameter.client_assertion", "assertion-secret");
+
+        String description = new ConnectorOptions(map).progressDescription();
+
+        org.assertj.core.api.Assertions.assertThat(description)
+                .contains("oauth2.tokenendpointuri=https://idp.example.com/token")
+                .doesNotContain("assertion-secret", "top-secret", "leak", "user:pw",
+                        "oauth2.parameter");
+    }
 }

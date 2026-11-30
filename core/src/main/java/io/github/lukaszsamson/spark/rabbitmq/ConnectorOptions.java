@@ -466,15 +466,31 @@ public final class ConnectorOptions implements Serializable {
     public String progressDescription() {
         StringBuilder out = new StringBuilder();
         normalizedOptions.forEach((key, value) -> {
-            if (SENSITIVE_OPTION_KEYS.contains(key)) {
+            // Token-request parameters are free-form and may carry credentials
+            // (client assertions, resource-owner passwords): never describe them.
+            if (SENSITIVE_OPTION_KEYS.contains(key)
+                    || key.startsWith(OAUTH2_PARAMETER_PREFIX.toLowerCase(Locale.ROOT))) {
                 return;
             }
             if (out.length() > 0) {
                 out.append(", ");
             }
-            out.append(key).append('=').append(value);
+            String shown = key.equals(OAUTH2_TOKEN_ENDPOINT_URI.toLowerCase(Locale.ROOT))
+                    ? withoutUserInfoAndQuery(value) : value;
+            out.append(key).append('=').append(shown);
         });
         return out.toString();
+    }
+
+    /** Scheme, host, port and path of a URI; user-info, query and fragment are dropped. */
+    private static String withoutUserInfoAndQuery(String uri) {
+        try {
+            java.net.URI parsed = new java.net.URI(uri);
+            return new java.net.URI(parsed.getScheme(), null, parsed.getHost(), parsed.getPort(),
+                    parsed.getPath(), null, null).toString();
+        } catch (java.net.URISyntaxException | RuntimeException e) {
+            return "<redacted>";
+        }
     }
 
     // ---- Validation ----

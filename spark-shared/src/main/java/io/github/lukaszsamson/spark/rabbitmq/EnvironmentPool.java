@@ -82,7 +82,7 @@ final class EnvironmentPool {
             String oauth2ClientId,
             String oauth2ClientSecretFingerprint,
             String oauth2GrantType,
-            java.util.Map<String, String> oauth2Parameters,
+            java.util.Map<String, String> oauth2ParameterFingerprints,
             String oauth2TlsTruststore,
             String oauth2TlsTruststorePasswordFingerprint,
             java.util.List<String> oauth2TlsCiphers,
@@ -132,12 +132,20 @@ final class EnvironmentPool {
                     options.getOAuth2ClientId(),
                     fingerprintSecret(options.getOAuth2ClientSecret()),
                     options.getOAuth2GrantType(),
-                    options.getOAuth2Parameters(),
+                    fingerprintValues(options.getOAuth2Parameters()),
                     options.getOAuth2TlsTruststore(),
                     fingerprintSecret(options.getOAuth2TlsTruststorePassword()),
                     options.getOAuth2TlsCiphers(),
                     options.getOAuth2TlsNamedGroups()
             );
+        }
+
+        /** Token-request parameters may carry credentials; key on fingerprints only. */
+        private static java.util.Map<String, String> fingerprintValues(
+                java.util.Map<String, String> values) {
+            java.util.Map<String, String> out = new java.util.TreeMap<>();
+            values.forEach((name, value) -> out.put(name, fingerprintSecret(value)));
+            return java.util.Collections.unmodifiableMap(out);
         }
 
         private static String fingerprintSecret(String secret) {
