@@ -58,6 +58,51 @@ class EnvironmentPoolTest {
         }
 
         @Test
+        void authenticationAndLimitsArePartOfTheKey() {
+            var base = EnvironmentPool.EnvironmentKey.from(opts("localhost:5552", "test-stream"));
+            String[][] variants = {
+                    {"requestedMaxFrameSize", "2097152"},
+                    {"maxFrameSizeBeforeAuthentication", "16384"},
+                    {"maxUncompressedSubEntryBatchSize", "1048576"},
+                    {"maxUncompressedSizePerChunk", "8388608"},
+                    {"saslMechanism", "external"},
+            };
+            for (String[] variant : variants) {
+                Map<String, String> map = new java.util.LinkedHashMap<>();
+                map.put("endpoints", "localhost:5552");
+                map.put("stream", "test-stream");
+                map.put(variant[0], variant[1]);
+                assertThat(EnvironmentPool.EnvironmentKey.from(new ConnectorOptions(map)))
+                        .as(variant[0]).isNotEqualTo(base);
+            }
+        }
+
+        @Test
+        void oauth2SettingsArePartOfTheKeyAndTheSecretIsFingerprinted() {
+            Map<String, String> map = new java.util.LinkedHashMap<>();
+            map.put("endpoints", "localhost:5552");
+            map.put("stream", "test-stream");
+            map.put("oauth2.tokenEndpointUri", "https://idp.example/token");
+            map.put("oauth2.clientId", "spark");
+            map.put("oauth2.clientSecret", "s3cret");
+            var key = EnvironmentPool.EnvironmentKey.from(new ConnectorOptions(map));
+
+            assertThat(key.toString()).doesNotContain("s3cret");
+            assertThat(key).isEqualTo(
+                    EnvironmentPool.EnvironmentKey.from(new ConnectorOptions(map)));
+
+            Map<String, String> otherSecret = new java.util.LinkedHashMap<>(map);
+            otherSecret.put("oauth2.clientSecret", "rotated");
+            assertThat(EnvironmentPool.EnvironmentKey.from(new ConnectorOptions(otherSecret)))
+                    .isNotEqualTo(key);
+
+            Map<String, String> withScope = new java.util.LinkedHashMap<>(map);
+            withScope.put("oauth2.parameter.scope", "rabbitmq.read");
+            assertThat(EnvironmentPool.EnvironmentKey.from(new ConnectorOptions(withScope)))
+                    .isNotEqualTo(key);
+        }
+
+        @Test
         void differentEndpointsProduceDifferentKeys() {
             ConnectorOptions opts1 = opts("host1:5552", "test-stream");
             ConnectorOptions opts2 = opts("host2:5552", "test-stream");

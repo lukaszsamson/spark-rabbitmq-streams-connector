@@ -3,7 +3,7 @@
 ## Purpose
 Provide a Spark DataSource V2 connector that reads from and writes to RabbitMQ Streams and Superstreams using the native RabbitMQ Streams transport. The connector must support batch and Structured Streaming (micro-batch), use RabbitMQ stream offsets as the position model, and persist broker offsets as best-effort metadata aligned with Spark commits.
 
-Target runtime: JVM 17-21 (Spark 4.0/4.1 compatibility range).
+Target runtime: JVM 17-21. Supported Spark lines: 3.5, 4.0, 4.1, 4.2, 4.3 (one artifact per line; see Compatibility and packaging).
 
 ## Goals
 - Source and sink support for RabbitMQ Streams and Superstreams.
@@ -29,7 +29,7 @@ Target runtime: JVM 17-21 (Spark 4.0/4.1 compatibility range).
 ## Implementation choices
 - Language: Java (primary) only. Scala is not used for V1.
 - Build: Maven.
-- Packaging: shaded RabbitMQ Streams client and transitive Netty/codec dependencies to avoid Spark classpath conflicts.
+- Packaging: shaded RabbitMQ Streams client and its transitive Netty, codec, credentials and Gson dependencies to avoid Spark classpath conflicts.
 
 ## Spark DataSource V2 interfaces
 - Provider: public `TableProvider` + `DataSourceRegister` for short name `rabbitmq_streams`.
@@ -125,14 +125,25 @@ Type coercion notes:
 - `Batch.planInputPartitions()` creates one partition per stream (or per split when `minPartitions` is set).
 - `Batch.createReaderFactory()` returns the same reader factory used by micro-batch.
 - No commit or broker offset tracking occurs.
-- If the stream is empty (`StreamStats` throws `NoOffsetException`), the batch produces zero rows and `planInputPartitions()` returns an empty array.
+- If the stream is empty (`StreamStats` throws `NoOffsetException`, or the stream is empty with a nonzero initial offset, see below), the batch produces zero rows and `planInputPartitions()` returns an empty array.
 
 ### Offset specification mapping
 - `earliest` -> `OffsetSpecification.first()`
 - `latest` -> `OffsetSpecification.next()`
 - `offset` -> `OffsetSpecification.offset(n)` (inclusive)
 - `timestamp` -> `OffsetSpecification.timestamp(epochMillis)` (may return messages before the timestamp)
-- For empty streams and `startingOffsets=latest`, the initial offset is the logical 0 (the next offset once the first message appears).
+- For empty streams and `startingOffsets=latest`, the initial offset is the logical 0 (the next offset once the first message appears), or the stream's configured initial offset when it has one.
+
+### Streams with a nonzero initial offset
+- RabbitMQ 4.4 can create a stream whose first record gets offset `N > 0` (`x-stream-initial-offset`; `StreamCreator.initialOffset(long)`). RabbitMQ 4.3 accepts the argument and ignores it.
+- While such a stream is empty the broker does not answer `NoOffsetException`. It reports `firstOffset = committedOffset = committedChunkId = N - 1`, which is exactly what a stream holding a single record at `N - 1` reports.
+- All stats lookups go through `StreamStatsResolver`. When the three values are equal it attaches a short-lived consumer at `OffsetSpecification.offset(first)` with a 1 s budget:
+  - a record at `first` is observed: the stats are real and are used unchanged (the verdict is cached for the stream);
+  - nothing, or only a higher offset, is observed: the stream is treated as empty with `firstOffset = N` and no committed data, so planning yields no rows and the next offset is `N` (the verdict is cached for 30 s);
+  - the probe cannot run (for example the environment is still recovering): it is retried a few times, then planning fails. Guessing either way would read a record that does not exist or skip one that does.
+- Trade-off: a genuine single record that takes longer than the probe budget to be delivered is read as "empty" and skipped by that plan.
+- The JVM system property `rabbitmq.streams.connector.initialOffsetDetection=false` disables the probe (driver and executors).
+- Existence validation (`validateConfiguredStreamExists`) uses raw stats and never probes.
 
 ### Timestamp probe semantics
 - The planner probes the broker with `OffsetSpecification.timestamp(epochMillis)` to resolve a starting or ending offset.
@@ -205,8 +216,8 @@ Type coercion notes:
     - `CompositeReadLimit`: apply the most restrictive of its components.
     - Unknown types: treat as `ReadAllAvailable`.
 - `latestOffset()` resolves the tail using both broker stats and a last-message probe consumer:
-  - Query `StreamStats` and prefer `StreamStats.committedOffset()` when available (RabbitMQ 4.3+).
-  - Fallback to `StreamStats.committedChunkId()` (chunk-start, conservative lower bound) for RabbitMQ 4.0/4.1.
+  - Query `StreamStats` (through `StreamStatsResolver`) and use `StreamStats.committedOffset()` (RabbitMQ 4.3+).
+  - A fallback to `StreamStats.committedChunkId()` (chunk-start, conservative lower bound) remains in the code for brokers older than 4.3; those brokers are no longer tested.
   - Also probe the stream tail by attaching a short-lived consumer at `OffsetSpecification.last()` and recording the highest message offset observed. The probe is required because broker `committed_offset` lags fresh publishes in practice (osiris commits in chunks and updates the stats counter on chunk seal/commit, not on append), so a stats-only path causes readers to miss data that is already published. Per-stream probe results are cached for `tailProbeCacheMs` (default 1000 ms) to bound broker churn under rapid trigger cadence; AvailableNow snapshotting and data-loss refresh seed the same cache.
   - Resolution: when the probe observes a message, use `probedTail = lastObservedOffset + 1` (probe wins, even when it is *below* `statsTail` — this protects against stats overshooting after a stream is deleted and recreated, where stats may briefly report stale values from before the recreation). When the probe finds no message, fall back to `statsTail`. Never regress below `startOffset`.
   - If `StreamStats` throws `NoOffsetException` (empty stream), return `startOffset` (no new data).
@@ -240,7 +251,7 @@ Type coercion notes:
 - Fail fast with a descriptive error when the stream is missing.
 - Validate broker version when version-gated options are set:
   - `filterValues` and producer-side filter extraction options require RabbitMQ 3.13+.
-  - `committedOffset()` requires RabbitMQ 4.3+; on older versions, fall back to `committedChunkId()` with a warning.
+  - `committedOffset()` requires RabbitMQ 4.3+; on older (untested) versions, fall back to `committedChunkId()` with a warning.
   - Unsupported combinations fail with a descriptive error at planning time.
 
 ## Resource management
@@ -269,6 +280,7 @@ Type coercion notes:
   - Deduplication is not guaranteed when sub-entry batching/compression is enabled.
   - Streaming deduplication requires `spark.speculation=false`; the connector fails fast otherwise.
 - `retryOnRecovery` remains enabled for at-least-once semantics.
+- `retryOnRecovery` covers messages already in flight when the connection drops. A `send()` issued while the producer is still recovering is rejected by the client (`CODE_PRODUCER_NOT_AVAILABLE`, 10002) and fails the task, as does a task that starts while the broker is unreachable. Recovery from a broker outage therefore relies on Spark task retries (`spark.task.maxFailures`) or a re-run of the write; already-published rows are then duplicated unless deduplication applies.
 - Register a `Resource.StateListener` on producers to log RECOVERING/CLOSED transitions.
 
 ### Producer send model
@@ -341,6 +353,12 @@ Type coercion notes:
 - `endpoints` (required unless `uris` is provided): comma-separated host:port for RabbitMQ Streams. Connector constructs URIs from `username`, `password`, `vhost`, and `tls`.
 - `uris` (optional): explicit list of `rabbitmq-stream://` URIs; overrides `endpoints`.
 - `username`, `password`, `vhost` (optional)
+- `saslMechanism` (plain|external|anonymous; default: client default, `PLAIN`)
+- `oauth2.tokenEndpointUri` (http/https URI; enables OAuth 2 client-credentials authentication), `oauth2.clientId`, `oauth2.clientSecret` (both required with it), `oauth2.grantType` (default `client_credentials`), `oauth2.parameter.<name>` (extra token-request parameters)
+- `oauth2.tls.truststore`, `oauth2.tls.truststorePassword`, `oauth2.tls.ciphers`, `oauth2.tls.namedGroups` (TLS for the token endpoint; https only; `namedGroups` needs Java 20+)
+- `requestedMaxFrameSize` (int > 0; frame size requested from the broker)
+- `maxFrameSizeBeforeAuthentication` (int > 0; cap on frames accepted before the connection is authenticated)
+- `maxUncompressedSubEntryBatchSize`, `maxUncompressedSizePerChunk` (int > 0; bounds on consumer-side decompression of compressed sub-entry batches)
 - `tls` (bool)
 - `tls.truststore`, `tls.truststorePassword`, `tls.keystore`, `tls.keystorePassword` (JKS; converted to Netty `SslContext`)
 - `tls.trustAll` (bool; dev only)
@@ -369,6 +387,8 @@ Type coercion notes:
 - Exactly one of `stream` or `superstream` must be set.
 - At least one of `endpoints` or `uris` must be set.
 - Invalid combinations fail with `IllegalArgumentException` and a descriptive message.
+- OAuth 2: `oauth2.clientId` and `oauth2.clientSecret` are required with `oauth2.tokenEndpointUri`; `username`/`password` (options or URI user-info) are rejected; `saslMechanism` must be `plain`; `oauth2.tls.*` requires an https token endpoint.
+- `maxUncompressedSubEntryBatchSize` must not exceed `maxUncompressedSizePerChunk` when both are set.
 
 ### Source options
 - `startingOffsets` (earliest|latest|offset|timestamp)
@@ -415,13 +435,15 @@ Type coercion notes:
 - `filterPostFilterClassV2` is removed (hard cutoff); connector fails fast if provided.
 - `ignoreUnknownColumns` (bool; default false; when true, extra input columns are ignored)
 
-### Auth extensions (future)
-- OAuth 2 client credentials and custom `CredentialsProvider` are planned but not required for V1.
+### Auth extensions
+- OAuth 2 client credentials are supported through the client's built-in token requester: the client fetches the token, authenticates with it and renews it before expiry. Each pooled environment owns its token lifecycle.
+- A custom `CredentialsProvider` extension point is not exposed.
 
 ## Security
 - TLS support via RabbitMQ Streams client settings, with JKS to Netty `SslContext` bridging.
-- Username/password and vhost support.
-- No credentials stored in checkpoints; use Spark config redaction patterns.
+- Username/password and vhost support; SASL `PLAIN`, `EXTERNAL` (client certificate) and `ANONYMOUS`; OAuth 2 client credentials.
+- No credentials stored in checkpoints; use Spark config redaction patterns. `password`, `oauth2.clientSecret` and the truststore/keystore passwords are redacted in logs and enter the environment-pool key only as fingerprints.
+- Decompression and pre-authentication frame limits (`maxUncompressedSubEntryBatchSize`, `maxUncompressedSizePerChunk`, `maxFrameSizeBeforeAuthentication`) bound memory a hostile or misconfigured peer can make the client allocate.
 
 ## Metrics and observability
 - Source metrics via `ReportsSourceMetrics` (string key-values in query progress):
@@ -444,9 +466,11 @@ Type coercion notes:
 - `storeOffset` writes performed during commits are observability metadata only; they may be inspected with the `rabbitmq-streams` CLI but do not influence what Spark reads on the next start.
 
 ## Compatibility and packaging
-- Spark 4.0 and 4.1 DataSource V2 APIs.
+- Spark 3.5 (Scala 2.12 and 2.13), 4.0, 4.1, 4.2 and 4.3 DataSource V2 APIs, one artifact per line (`spark35`, `spark35_2.12`, `spark40`, `spark41`, `spark42`, `spark43`). Shared code compiles against Spark 4.0. Spark 4.0 is end-of-life upstream: its artifact is built, unit-tested and published, but it is not in the CI integration-test matrix.
+- `rabbitmq-stream-java-client` 1.13.1.
 - Build for Java 17 bytecode; runtime compatible with Java 17-21.
-- Shade RabbitMQ Streams client and transitive Netty/codec dependencies to avoid Spark classpath conflicts; relocate packages and document that only NIO transport is supported when shaded.
+- Shade RabbitMQ Streams client and transitive Netty/codec dependencies to avoid Spark classpath conflicts; relocate packages and document that only NIO transport is supported when shaded. The client's credentials library (`com.rabbitmq.client:credentials`) and Gson are bundled and relocated too: client 1.12+ loads them when an environment is built, with or without OAuth 2.
+- CI runs every distributable jar on a classpath of its own (plus `slf4j-api`) and builds a client environment builder from it, so a dependency missing from the shaded jar fails the build.
 
 ## Connector extension interfaces
 - `addressResolverClass` must implement a connector-defined interface (not RabbitMQ client types), have a public no-arg constructor, and run on the driver.
@@ -457,11 +481,9 @@ Type coercion notes:
 - `partitionerClass` must implement a connector-defined routing interface (not RabbitMQ client types) and run on executors; routing must be deterministic for a given input.
 
 ## Requirements
-- Minimum RabbitMQ version: 3.11 (superstreams, single active consumer).
-- Recommended RabbitMQ version: 4.3+ (precise tail offset via `committedOffset()`).
-- Optional features by version:
-  - 3.13+: stream filtering (filter options)
-  - 4.3+: precise end offsets; 4.0/4.1 use `committedChunkId()` approximation.
+- Supported and integration-tested RabbitMQ series: 4.3 and 4.4 (the series maintained upstream). CI runs every Spark profile on 4.4 and one job on 4.3.
+- Older brokers are not tested. The protocol-level minimums still apply (3.11 superstreams and single active consumer, 3.13 stream filtering, 4.3 precise tail offsets via `committedOffset()`).
+- 4.4+: streams created with a nonzero initial offset.
 
 ## Optional compatibility with Spark 3.4/3.5 (outline)
 - Separate artifact or build profile targeting Spark 3.4/3.5 with Scala 2.12 dependencies.
@@ -474,7 +496,7 @@ Type coercion notes:
 - Limit features to those available in Spark 3.4/3.5 (no Spark 4.x-only APIs).
 
 ## SupportsRealTimeMode (Spark 4.x) design
-- Plan for a V1.1 implementation.
+- Implemented in the Spark 4.1+ artifacts (`spark41`, `spark42`, `spark43`); not available on Spark 3.5 or 4.0.
 - Mode: unbounded `planInputPartitions(start)` with end offsets resolved by stream tail.
 - `mergeOffsets` aggregates latest offsets from partitions into a single Offset JSON map.
 - Uses the same push-to-pull adapter and credit flow control.
@@ -483,7 +505,7 @@ Type coercion notes:
 ## Testing strategy
 - Unit tests for option parsing, schema mapping, and offset conversions.
 - Integration tests using RabbitMQ in Docker via Testcontainers (stream plugin enabled).
-- Structured Streaming tests using Spark 4.0/4.1 local mode.
+- Structured Streaming tests in Spark local mode for each CI profile (3.5 with Scala 2.12 and 2.13, 4.1, 4.2, 4.3).
 - Push-to-pull adapter tests (queue bounds, slow/fast producers, empty stream).
 - Offset JSON serialization round-trip tests.
 - Superstream topology change tests.

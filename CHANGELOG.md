@@ -12,7 +12,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Stateful real-time queries on Spark 4.3 (aggregation, `dropDuplicates`) are covered by integration tests with the RabbitMQ source.
 - Checkpoint offset fallback (stop-time broker offset reporting, missing-partition recovery) understands Spark 4.2+ named sources (`sources/<name>`) and the v2 `sourceId:offset` offset log written by Spark 4.3. On Spark 4.2, which keeps the positional log for named sources, the fallback applies to single-source queries only.
 
+- OAuth 2 client-credentials authentication: `oauth2.tokenEndpointUri`, `oauth2.clientId`, `oauth2.clientSecret`, `oauth2.grantType`, `oauth2.parameter.<name>`, and `oauth2.tls.truststore` / `truststorePassword` / `ciphers` / `namedGroups` for the token endpoint. The client fetches and renews the token.
+- `saslMechanism` option (`plain`, `external`, `anonymous`).
+- `requestedMaxFrameSize` and `maxFrameSizeBeforeAuthentication` options.
+- `maxUncompressedSubEntryBatchSize` and `maxUncompressedSizePerChunk` options to bound consumer-side decompression of compressed sub-entry batches.
+- Streams created with a nonzero initial offset (RabbitMQ 4.4, `x-stream-initial-offset`) are supported, including queries that start while the stream is still empty.
+
 ### Changed
+- Spark 4.0 is end-of-life upstream and is no longer in the CI integration-test matrix. The `spark-rabbitmq-streams-connector-spark40` artifact is still built, unit-tested and published.
+- RabbitMQ 4.3 and 4.4 are the supported and tested broker series; integration tests run on 4.4, with one job on 4.3.
+- Upgraded `rabbitmq-stream-java-client` from 1.6.0 to 1.13.1. This brings upstream fixes for compressed sub-entry publishing and recovery, leaked in-flight permits, consumer recovery, and UTF-8 wire lengths. The client now decodes AMQP 1.0 with its internal codec by default and delivers resource state events asynchronously.
+- The shaded jars now bundle and relocate the client's credentials library and Gson, which client 1.12+ needs even without OAuth 2. CI runs each distributable jar on its own classpath to catch missing dependencies.
 - Integration tests run against Spark 4.3 by default.
 - Release automation now uses Central Publishing Maven Plugin `0.11.0`, waits for automatic publication, and can resume an already-validated Central deployment for up to 30 minutes without uploading duplicate artifacts.
 

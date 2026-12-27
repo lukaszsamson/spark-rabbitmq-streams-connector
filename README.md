@@ -25,8 +25,8 @@ Provides a Spark DataSource V2 connector that reads from and writes to [RabbitMQ
 |-----------|--------------------|
 | Apache Spark | 3.5.x, 4.0.x, 4.1.x, 4.2.x, 4.3.x |
 | Java | 17, 21 |
-| RabbitMQ | 3.11+ (minimum), 3.13+ (filtering), 4.0+ (superstreams improvements), 4.3+ (precise tail offsets via `committedOffset()`) |
-| rabbitmq-stream-java-client | 1.6.0 |
+| RabbitMQ | 4.3.x, 4.4.x (the series maintained upstream; integration-tested). Older brokers are no longer tested. Streams created with a nonzero initial offset need 4.4+. |
+| rabbitmq-stream-java-client | 1.13.1 |
 | Scala | 2.12 (Spark 3.5 only), 2.13 |
 
 ### Artifacts
@@ -39,6 +39,8 @@ Provides a Spark DataSource V2 connector that reads from and writes to [RabbitMQ
 | 4.1.x | 2.13 | `spark-rabbitmq-streams-connector-spark41` |
 | 4.2.x | 2.13 | `spark-rabbitmq-streams-connector-spark42` |
 | 4.3.x | 2.13 | `spark-rabbitmq-streams-connector-spark43` |
+
+Spark 4.0 is end-of-life upstream: its artifact is still built, unit-tested and published, but CI no longer runs integration tests against it.
 
 ## Quick start
 
@@ -211,6 +213,16 @@ By default, unrecognized columns cause an error. Set `ignoreUnknownColumns=true`
 | `uris` | string | yes* | — | Explicit `rabbitmq-stream://` URIs; overrides `endpoints` |
 | `username` | string | no | — | RabbitMQ username |
 | `password` | string | no | — | RabbitMQ password |
+| `saslMechanism` | string | no | `plain` | SASL mechanism: `plain`, `external` (client certificate; needs `tls.keystore`) or `anonymous` |
+| `oauth2.tokenEndpointUri` | string | no | — | OAuth 2 token endpoint; enables client-credentials authentication (see [OAuth 2](#oauth-2)) |
+| `oauth2.clientId` | string | with OAuth 2 | — | OAuth 2 client ID |
+| `oauth2.clientSecret` | string | with OAuth 2 | — | OAuth 2 client secret |
+| `oauth2.grantType` | string | no | `client_credentials` | Grant type sent to the token endpoint |
+| `oauth2.parameter.<name>` | string | no | — | Extra token request parameter, e.g. `oauth2.parameter.scope`, `oauth2.parameter.audience` |
+| `oauth2.tls.truststore` | string | no | JVM default | Truststore for the token endpoint (separate from the broker's `tls.truststore`) |
+| `oauth2.tls.truststorePassword` | string | no | — | Token endpoint truststore password |
+| `oauth2.tls.ciphers` | string | no | — | Comma-separated TLS cipher suites for token requests |
+| `oauth2.tls.namedGroups` | string | no | — | Comma-separated TLS named groups for token requests (Java 20+) |
 | `vhost` | string | no | — | RabbitMQ virtual host |
 | `tls` | bool | no | false | Enable TLS |
 | `tls.truststore` | string | no | — | JKS truststore path |
@@ -237,6 +249,10 @@ By default, unrecognized columns cause an error. Set `ignoreUnknownColumns=true`
 |--------|------|---------|-------------|
 | `rpcTimeoutMs` | long | — | RPC timeout for broker operations |
 | `requestedHeartbeatSeconds` | long | — | Heartbeat interval |
+| `requestedMaxFrameSize` | int | client default (1 MiB) | Maximum frame size in bytes requested from the broker. A message that does not fit in a frame is rejected when written |
+| `maxFrameSizeBeforeAuthentication` | int | 8192 | Maximum frame size in bytes accepted before authentication completes; match the broker's `stream.initial_frame_max`. Rarely needs changing |
+| `maxUncompressedSubEntryBatchSize` | int | 67108864 | Maximum uncompressed size in bytes of one compressed sub-entry batch read by a consumer |
+| `maxUncompressedSizePerChunk` | int | 1073741824 | Maximum total uncompressed size in bytes of the sub-entry batches in one chunk |
 | `lazyInitialization` | bool | false | Delay connection opening until first environment use |
 | `scheduledExecutorService` | string | — | Scheduled executor service factory class |
 | `netty.eventLoopGroup` | string | — | Netty event loop group factory class |
@@ -437,6 +453,34 @@ hooks use `Object` in their method signatures. The connector validates runtime t
 `ByteBufAllocator`, `Channel`, and `Bootstrap`.
 
 All extension classes must have a public no-arg constructor.
+
+### OAuth 2
+
+Set `oauth2.tokenEndpointUri`, `oauth2.clientId` and `oauth2.clientSecret` to authenticate with a token instead of `username`/`password` (the two cannot be combined). The RabbitMQ client fetches the token with the client-credentials grant, presents it to the broker, and renews it before it expires; driver and executors each fetch their own. The broker needs the `rabbitmq_auth_backend_oauth2` plugin.
+
+```python
+df = (spark.read.format("rabbitmq_streams")
+      .option("endpoints", "rabbit:5552")
+      .option("stream", "orders")
+      .option("oauth2.tokenEndpointUri", "https://idp.example.com/oauth2/token")
+      .option("oauth2.clientId", "spark-reader")
+      .option("oauth2.clientSecret", secret)
+      .option("oauth2.parameter.scope", "rabbitmq.read:*/orders")
+      .load())
+```
+
+- Spark lowercases option names, so `oauth2.parameter.<name>` reaches the token endpoint with a lowercase name. The standard parameters (`scope`, `audience`, `resource`) are lowercase already.
+- Token endpoint TLS uses the JVM's default trust unless `oauth2.tls.truststore` is set; the broker's `tls.*` options do not apply to it.
+- `oauth2.clientSecret` and `oauth2.tls.truststorePassword` are left out of logged option summaries.
+- Large tokens may need a higher `maxFrameSizeBeforeAuthentication` on the client and `stream.initial_frame_max` on the broker.
+
+### Decompression limits
+
+When producers use sub-entry batching with compression, a consumer must decompress a whole batch before it can read any record in it. `queueCapacity` counts records after decoding, so it does not bound this allocation. `maxUncompressedSubEntryBatchSize` (64 MiB by default) and `maxUncompressedSizePerChunk` (1 GiB) do; lower them on small executors. A batch larger than the consumer's limit fails the read, so keep the limit at or above what producers write and what the broker accepts.
+
+### Streams with a nonzero initial offset
+
+RabbitMQ 4.4 can create a stream whose first record has a chosen offset (`x-stream-initial-offset`). Such streams are supported, including a query that starts while the stream is still empty and resumes from its checkpoint with `failOnDataLoss=true`. While such a stream is empty the broker reports the same statistics as a stream holding one record, so the connector reads from that offset once to tell them apart; this adds up to about one second to planning while the stream stays empty. The same read happens once for a stream that really holds a single record. Set the JVM system property `rabbitmq.streams.connector.initialOffsetDetection=false` on the driver and executors to turn the detection off when no stream uses an initial offset.
 
 ## Limitations
 

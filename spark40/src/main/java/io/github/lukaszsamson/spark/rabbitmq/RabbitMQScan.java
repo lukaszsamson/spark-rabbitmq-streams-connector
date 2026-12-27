@@ -313,7 +313,7 @@ final class RabbitMQScan implements Scan {
     private long[] resolveStreamOffsetRange(Environment env, String stream) {
         StreamStats stats;
         try {
-            stats = env.queryStreamStats(stream);
+            stats = StreamStatsResolver.query(env, stream);
         } catch (StreamDoesNotExistException e) {
             // Single stream mode: always fail fast (configuration error)
             if (options.isStreamMode()) {

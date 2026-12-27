@@ -53,7 +53,7 @@ final class MessageViewCoercion {
         putIfNotNull(out, "correlation_id", coerceIdToString(properties.getCorrelationId()));
         putIfNotNull(out, "content_type", properties.getContentType());
         putIfNotNull(out, "content_encoding", properties.getContentEncoding());
-        // QpidProtonCodec returns NULL_TIMESTAMP = 0L for absent timestamps; treat
+        // The client codecs return 0L for absent timestamps; treat
         // <= 0 as unset, consistent with MessageToRowConverter#timestampOrNull.
         // A genuine epoch-0 timestamp is indistinguishable from unset and is omitted.
         if (properties.getAbsoluteExpiryTime() > 0) {

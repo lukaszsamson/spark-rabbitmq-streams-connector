@@ -954,7 +954,9 @@ class RealTimeModeTest {
 
         @Override
         public long firstOffset() {
-            return offset;
+            // A stream that starts at 0 and ends at `offset`; equal first and committed
+            // offsets would describe a single-record stream and trigger a probe read.
+            return 0L;
         }
 
         @Override

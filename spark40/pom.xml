@@ -110,6 +110,8 @@
                                     <include>io.github.lukaszsamson:spark-rabbitmq-streams-connector-core</include>
                                     <include>io.github.lukaszsamson:spark-rabbitmq-streams-connector-spark-shared</include>
                                     <include>com.rabbitmq:stream-client</include>
+                                    <include>com.rabbitmq.client:credentials</include>
+                                    <include>com.google.code.gson:gson</include>
                                     <include>io.netty:*</include>
                                     <include>org.apache.qpid:proton-j</include>
                                     <include>com.swiftmq:swiftmq-client</include>
@@ -120,6 +122,14 @@
                                 </includes>
                             </artifactSet>
                             <relocations>
+                                <relocation>
+                                    <pattern>com.rabbitmq.client</pattern>
+                                    <shadedPattern>${shading.prefix}.com.rabbitmq.client</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>com.google.gson</pattern>
+                                    <shadedPattern>${shading.prefix}.com.google.gson</shadedPattern>
+                                </relocation>
                                 <relocation>
                                     <pattern>com.rabbitmq.stream</pattern>
                                     <shadedPattern>${shading.prefix}.com.rabbitmq.stream</shadedPattern>

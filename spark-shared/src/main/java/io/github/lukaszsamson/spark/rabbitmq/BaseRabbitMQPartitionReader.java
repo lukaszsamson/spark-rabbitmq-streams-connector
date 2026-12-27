@@ -435,7 +435,7 @@ class BaseRabbitMQPartitionReader implements PartitionReader<InternalRow> {
 
         // Detect offset-out-of-range (retention truncation)
         try {
-            StreamStats stats = environment.queryStreamStats(stream);
+            StreamStats stats = StreamStatsResolver.query(environment, stream);
             long firstAvailable = stats.firstOffset();
             if (startOffset < firstAvailable) {
                 handleStartOffsetOutOfRange(firstAvailable);
@@ -708,7 +708,7 @@ class BaseRabbitMQPartitionReader implements PartitionReader<InternalRow> {
         long statsTail = 0;
         long committedChunkFallback = 0;
         try {
-            StreamStats stats = env.queryStreamStats(stream);
+            StreamStats stats = StreamStatsResolver.query(env, stream);
             try {
                 stats.firstOffset();
             } catch (NoOffsetException e) {
@@ -1237,7 +1237,7 @@ class BaseRabbitMQPartitionReader implements PartitionReader<InternalRow> {
             return -1L;
         }
 
-        StreamStats stats = env.queryStreamStats(stream);
+        StreamStats stats = StreamStatsResolver.query(env, stream);
         long first;
         try {
             first = stats.firstOffset();
@@ -1346,7 +1346,7 @@ class BaseRabbitMQPartitionReader implements PartitionReader<InternalRow> {
             return -1L;
         }
 
-        StreamStats stats = env.queryStreamStats(stream);
+        StreamStats stats = StreamStatsResolver.query(env, stream);
         long resolvedTail = resolveTailOffsetInclusive(stats);
         lastStatsTailOffset = resolvedTail;
         lastStatsTailNanos = System.nanoTime();

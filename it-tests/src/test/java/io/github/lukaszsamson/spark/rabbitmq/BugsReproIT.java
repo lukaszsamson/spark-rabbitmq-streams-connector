@@ -252,7 +252,9 @@ class BugsReproIT extends AbstractRabbitMQIT {
                 .option("startingOffsets", "offset")
                 .option("startingOffset", "0")
                 .option("failOnDataLoss", "false")
-                .option("maxRecordsPerTrigger", "10")
+                // Brokers enforce a 4096-byte minimum segment, so more records survive
+                // retention than this test was written for; keep the batch count bounded.
+                .option("maxRecordsPerTrigger", "100")
                 .option("metadataFields", "")
                 .option("addressResolverClass",
                         "io.github.lukaszsamson.spark.rabbitmq.TestAddressResolver")

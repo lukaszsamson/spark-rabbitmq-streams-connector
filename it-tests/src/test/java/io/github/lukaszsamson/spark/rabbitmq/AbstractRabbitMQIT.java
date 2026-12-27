@@ -53,12 +53,22 @@ abstract class AbstractRabbitMQIT {
     private static final long ENV_BUILD_RETRY_DELAY_MS = 1500;
 
     /**
+     * Broker image. Defaults to the newest supported RabbitMQ series; override with the
+     * {@code RABBITMQ_IMAGE} environment variable to test another supported series.
+     */
+    /** Smallest stream segment size current brokers accept. */
+    static final long MIN_SEGMENT_SIZE_BYTES = 4096L;
+
+    static final String RABBITMQ_IMAGE = System.getenv().getOrDefault(
+            "RABBITMQ_IMAGE", "rabbitmq:4.4-management");
+
+    /**
      * Shared RabbitMQ container with stream plugin enabled.
      * Static @Container: started once per test class, shared across test methods.
      */
     @Container
     static final RabbitMQContainer RABBIT = new RabbitMQContainer(
-            DockerImageName.parse("rabbitmq:4.0-management"))
+            DockerImageName.parse(RABBITMQ_IMAGE))
             .withTmpFs(Map.of("/var/lib/rabbitmq", "rw,noexec,nosuid,size=512m"))
             .withCreateContainerCmdModifier(cmd -> cmd.withEntrypoint(
                     "bash",
@@ -292,7 +302,8 @@ abstract class AbstractRabbitMQIT {
                     "rabbitmq-streams", "add_super_stream", name,
                     "--partitions", String.valueOf(partitions),
                     "--max-length-bytes", String.valueOf(maxLengthBytes),
-                    "--stream-max-segment-size-bytes", String.valueOf(maxSegmentSizeBytes));
+                    "--stream-max-segment-size-bytes",
+                    String.valueOf(Math.max(MIN_SEGMENT_SIZE_BYTES, maxSegmentSizeBytes)));
             if (result.getExitCode() != 0) {
                 throw new RuntimeException(
                         "Failed to create retained superstream '" + name + "': " + result.getStderr());
@@ -492,7 +503,8 @@ abstract class AbstractRabbitMQIT {
                 .maxLengthBytes(
                         com.rabbitmq.stream.ByteCapacity.B(maxLengthBytes))
                 .maxSegmentSizeBytes(
-                        com.rabbitmq.stream.ByteCapacity.B(maxSegmentSizeBytes))
+                        com.rabbitmq.stream.ByteCapacity.B(
+                                Math.max(MIN_SEGMENT_SIZE_BYTES, maxSegmentSizeBytes)))
                 .create();
         LOG.info("Created stream '{}' with maxLengthBytes={}, maxSegmentSizeBytes={}",
                 name, maxLengthBytes, maxSegmentSizeBytes);

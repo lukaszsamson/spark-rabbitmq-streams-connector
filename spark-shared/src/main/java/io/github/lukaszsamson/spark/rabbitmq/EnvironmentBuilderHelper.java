@@ -4,6 +4,7 @@ import com.rabbitmq.stream.Address;
 import com.rabbitmq.stream.BackOffDelayPolicy;
 import com.rabbitmq.stream.Environment;
 import com.rabbitmq.stream.EnvironmentBuilder;
+import com.rabbitmq.stream.sasl.DefaultSaslConfiguration;
 import com.rabbitmq.stream.observation.micrometer.MicrometerObservationCollectorBuilder;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBufAllocator;
@@ -15,6 +16,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -106,6 +108,17 @@ final class EnvironmentBuilderHelper {
 
     private static void configureCredentials(EnvironmentBuilder builder,
                                               ConnectorOptions options) {
+        ConnectorOptions.SaslMechanism mechanism = options.getSaslMechanism();
+        if (mechanism != null) {
+            builder.saslConfiguration(switch (mechanism) {
+                case PLAIN -> DefaultSaslConfiguration.PLAIN;
+                case EXTERNAL -> DefaultSaslConfiguration.EXTERNAL;
+                case ANONYMOUS -> DefaultSaslConfiguration.ANONYMOUS;
+            });
+        }
+        if (options.isOAuth2Enabled()) {
+            configureOAuth2(builder, options);
+        }
         if (options.getUsername() != null) {
             builder.username(options.getUsername());
         }
@@ -114,6 +127,58 @@ final class EnvironmentBuilderHelper {
         }
         if (options.getVhost() != null) {
             builder.virtualHost(options.getVhost());
+        }
+    }
+
+    /**
+     * OAuth 2 client-credentials authentication. The client fetches the token from
+     * the token endpoint, presents it as the SASL PLAIN password, and renews it
+     * before it expires. The token endpoint's TLS settings are separate from the
+     * broker's ({@code tls.*}).
+     */
+    private static void configureOAuth2(EnvironmentBuilder builder, ConnectorOptions options) {
+        EnvironmentBuilder.OAuth2Configuration oauth2 = builder.oauth2()
+                .tokenEndpointUri(options.getOAuth2TokenEndpointUri())
+                .clientId(options.getOAuth2ClientId())
+                .clientSecret(options.getOAuth2ClientSecret());
+        if (options.getOAuth2GrantType() != null && !options.getOAuth2GrantType().isEmpty()) {
+            oauth2.grantType(options.getOAuth2GrantType());
+        }
+        options.getOAuth2Parameters().forEach(oauth2::parameter);
+
+        List<String> ciphers = options.getOAuth2TlsCiphers();
+        List<String> namedGroups = options.getOAuth2TlsNamedGroups();
+        String truststore = options.getOAuth2TlsTruststore();
+        boolean hasTruststore = truststore != null && !truststore.isEmpty();
+        if (hasTruststore || !ciphers.isEmpty() || !namedGroups.isEmpty()) {
+            // The client applies ciphers and named groups only to an explicit context.
+            oauth2.sslContext(buildTokenEndpointSslContext(
+                    hasTruststore ? truststore : null, options.getOAuth2TlsTruststorePassword()));
+        }
+        if (!ciphers.isEmpty()) {
+            oauth2.ciphers(ciphers.toArray(new String[0]));
+        }
+        if (!namedGroups.isEmpty()) {
+            oauth2.namedGroups(namedGroups.toArray(new String[0]));
+        }
+        oauth2.environmentBuilder();
+    }
+
+    private static SSLContext buildTokenEndpointSslContext(String truststore, String password) {
+        try {
+            if (truststore == null) {
+                return SSLContext.getDefault();
+            }
+            TrustManagerFactory tmf = TrustManagerFactory.getInstance(
+                    TrustManagerFactory.getDefaultAlgorithm());
+            tmf.init(loadKeyStore(truststore, password));
+            SSLContext context = SSLContext.getInstance("TLS");
+            context.init(null, tmf.getTrustManagers(), null);
+            return context;
+        } catch (GeneralSecurityException | IOException e) {
+            throw new IllegalArgumentException(
+                    "Failed to build TLS context for '" +
+                            ConnectorOptions.OAUTH2_TOKEN_ENDPOINT_URI + "': " + e.getMessage(), e);
         }
     }
 
@@ -344,6 +409,18 @@ final class EnvironmentBuilderHelper {
         }
         if (options.getRequestedHeartbeatSeconds() != null) {
             builder.requestedHeartbeat(Duration.ofSeconds(options.getRequestedHeartbeatSeconds()));
+        }
+        if (options.getRequestedMaxFrameSize() != null) {
+            builder.requestedMaxFrameSize(options.getRequestedMaxFrameSize());
+        }
+        if (options.getMaxFrameSizeBeforeAuthentication() != null) {
+            builder.maxFrameSizeBeforeAuthentication(options.getMaxFrameSizeBeforeAuthentication());
+        }
+        if (options.getMaxUncompressedSubEntryBatchSize() != null) {
+            builder.maxUncompressedSubEntryBatchSize(options.getMaxUncompressedSubEntryBatchSize());
+        }
+        if (options.getMaxUncompressedSizePerChunk() != null) {
+            builder.maxUncompressedSizePerChunk(options.getMaxUncompressedSizePerChunk());
         }
         if (options.getForceReplicaForConsumers() != null) {
             builder.forceReplicaForConsumers(options.getForceReplicaForConsumers());
