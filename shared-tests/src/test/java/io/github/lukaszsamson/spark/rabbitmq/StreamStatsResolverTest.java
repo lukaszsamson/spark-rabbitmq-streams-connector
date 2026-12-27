@@ -180,4 +180,55 @@ class StreamStatsResolverTest {
             StreamStatsResolver.setProbeRetryDelayMs(2_000L);
         }
     }
+
+    // ---- ranges left without messages after retention ----
+
+    private static RabbitMQMicroBatchStream lossTolerantStream(Environment env) throws Exception {
+        java.util.Map<String, String> map = new java.util.HashMap<>();
+        map.put("endpoints", "localhost:5552");
+        map.put("stream", "s");
+        map.put("failOnDataLoss", "false");
+        ConnectorOptions opts = new ConnectorOptions(map);
+        RabbitMQMicroBatchStream stream = new RabbitMQMicroBatchStream(
+                opts, RabbitMQStreamTable.buildSourceSchema(opts.getMetadataFields()), "/tmp/checkpoint");
+        java.lang.reflect.Field field =
+                BaseRabbitMQMicroBatchStream.class.getDeclaredField("environment");
+        field.setAccessible(true);
+        field.set(stream, env);
+        return stream;
+    }
+
+    @Test
+    void truncatedRangeWithOnlyStoredOffsetEntriesIsSkipped() throws Exception {
+        // Retention removed every record; offsets 4300 and 4301 are stored-offset entries.
+        Environment env = environment(null);
+        when(env.queryStreamStats("s")).thenReturn(stats(4300, 4301, 4301));
+
+        assertThat(lossTolerantStream(env).validateStartOffset("s", 4096, 4301)).isEqualTo(-1L);
+    }
+
+    @Test
+    void truncatedRangeWithAMessageAdvancesToFirstAvailable() throws Exception {
+        Environment env = environment(4300L);
+        when(env.queryStreamStats("s")).thenReturn(stats(4300, 4400, 4390));
+
+        assertThat(lossTolerantStream(env).validateStartOffset("s", 4096, 4350)).isEqualTo(4300L);
+    }
+
+    @Test
+    void truncatedRangeWhoseFirstMessageLiesBeyondItIsSkipped() throws Exception {
+        Environment env = environment(4350L);
+        when(env.queryStreamStats("s")).thenReturn(stats(4300, 4400, 4390));
+
+        assertThat(lossTolerantStream(env).validateStartOffset("s", 4096, 4302)).isEqualTo(-1L);
+    }
+
+    @Test
+    void truncatedRangeIsKeptWhenTheCheckCannotRun() throws Exception {
+        Environment env = mock(Environment.class);
+        when(env.consumerBuilder()).thenThrow(new IllegalStateException("closed"));
+        when(env.queryStreamStats("s")).thenReturn(stats(4300, 4400, 4390));
+
+        assertThat(lossTolerantStream(env).validateStartOffset("s", 4096, 4350)).isEqualTo(4300L);
+    }
 }

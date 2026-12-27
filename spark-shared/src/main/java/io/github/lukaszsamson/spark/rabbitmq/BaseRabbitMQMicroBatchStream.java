@@ -656,6 +656,36 @@ class BaseRabbitMQMicroBatchStream
     }
 
     /**
+     * After retention has removed every record, the offsets a stream still reports can
+     * belong to entries that are not messages: each broker offset store
+     * ({@code storeBrokerOffsets}) appends one. A reader planned over such a range would
+     * wait for a message that cannot arrive. Reads from {@code first} to find out; when in
+     * doubt (probe failure, slow delivery with messages known to exist) answers false.
+     */
+    private boolean holdsNoMessageInRange(Environment env, String stream, long first, long endOff) {
+        if (!StreamStatsResolver.isDetectionEnabled()) {
+            return false;
+        }
+        try {
+            long firstMessage = probeFirstMessageOffsetInclusive(
+                    env, stream, com.rabbitmq.stream.OffsetSpecification.offset(first),
+                    StreamStatsResolver.SINGLE_RECORD_PROBE_WAIT_MS);
+            if (firstMessage >= 0) {
+                return firstMessage >= endOff;
+            }
+            long lastMessage = probeLastMessageOffsetInclusive(env, stream, TAIL_PROBE_WAIT_MS);
+            return lastMessage < first;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (RuntimeException e) {
+            LOG.debug("Unable to check stream '{}' for messages from offset {}: {}",
+                    stream, first, e.toString());
+            return false;
+        }
+    }
+
+    /**
      * Validate a partition's start offset against the broker's first available offset.
      * Handles retention truncation and stream deletion per failOnDataLoss setting.
      *
@@ -685,6 +715,14 @@ class BaseRabbitMQMicroBatchStream
                 LOG.warn("Start offset {} is before first available {} in stream '{}', " +
                                 "advancing to first available (data loss detected)",
                         startOff, firstAvailable, stream);
+                if (endOff != Long.MAX_VALUE
+                        && holdsNoMessageInRange(env, stream, firstAvailable, endOff)) {
+                    LOG.warn("Stream '{}' holds no message in [{}, {}): retention removed the "
+                                    + "records and only non-message entries (stored offsets) remain; "
+                                    + "nothing to read for this range",
+                            stream, firstAvailable, endOff);
+                    return -1;
+                }
                 return firstAvailable;
             }
             return startOff;
