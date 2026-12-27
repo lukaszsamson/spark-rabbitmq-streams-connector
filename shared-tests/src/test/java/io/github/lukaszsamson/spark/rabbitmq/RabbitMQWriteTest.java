@@ -944,6 +944,103 @@ class RabbitMQWriteTest {
         }
 
         @Test
+        void writeResendsInOrderWhileProducerIsRecovering() throws Exception {
+            RabbitMQDataWriter writer = new RabbitMQDataWriter(
+                    minimalSinkOptions(), minimalSinkSchema(), 0, 1, -1);
+            RecoveringProducer producer = new RecoveringProducer(2);
+            setPrivateField(writer, "producer", producer);
+
+            writer.write(new GenericInternalRow(new Object[]{"a".getBytes()}));
+            producer.rejectNext(1);
+            writer.write(new GenericInternalRow(new Object[]{"b".getBytes()}));
+            RabbitMQWriterCommitMessage message = (RabbitMQWriterCommitMessage) writer.commit();
+
+            assertThat(producer.accepted).containsExactly("a", "b");
+            assertThat(producer.rejected).isEqualTo(3);
+            // A rejected send never left the client: it is neither a confirm nor an error.
+            assertThat(message.getPublishConfirms()).isEqualTo(2);
+            assertThat(message.getPublishErrors()).isZero();
+        }
+
+        @Test
+        void writeFailsWhenProducerDoesNotRecoverInTime() throws Exception {
+            Map<String, String> opts = minimalSinkMap();
+            opts.put("recoveryWaitTimeoutMs", "300");
+            RabbitMQDataWriter writer = new RabbitMQDataWriter(
+                    new ConnectorOptions(opts), minimalSinkSchema(), 0, 1, -1);
+            RecoveringProducer producer = new RecoveringProducer(Integer.MAX_VALUE);
+            setPrivateField(writer, "producer", producer);
+
+            long start = System.nanoTime();
+            assertThatThrownBy(() -> writer.write(new GenericInternalRow(new Object[]{"a".getBytes()})))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("did not recover within recoveryWaitTimeoutMs=300 ms")
+                    .hasMessageContaining("lastCode=10002");
+            assertThat(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start))
+                    .isBetween(250L, 5_000L);
+            assertThat(producer.accepted).isEmpty();
+        }
+
+        @Test
+        void writeFailsImmediatelyOnRejectedSendWhenRecoveryWaitIsDisabled() throws Exception {
+            Map<String, String> opts = minimalSinkMap();
+            opts.put("recoveryWaitTimeoutMs", "0");
+            RabbitMQDataWriter writer = new RabbitMQDataWriter(
+                    new ConnectorOptions(opts), minimalSinkSchema(), 0, 1, -1);
+            RecoveringProducer producer = new RecoveringProducer(1);
+            setPrivateField(writer, "producer", producer);
+
+            writer.write(new GenericInternalRow(new Object[]{"a".getBytes()}));
+
+            assertThat(producer.rejected).isEqualTo(1);
+            assertThat(producer.accepted).isEmpty();
+            assertThatThrownBy(() -> writer.write(new GenericInternalRow(new Object[]{"b".getBytes()})))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("lastCode=10002");
+        }
+
+        @Test
+        void asynchronousNotAvailableConfirmationIsStillAFailure() throws Exception {
+            RabbitMQDataWriter writer = new RabbitMQDataWriter(
+                    minimalSinkOptions(), minimalSinkSchema(), 0, 1, -1);
+            DeferredConfirmationProducer producer = new DeferredConfirmationProducer();
+            setPrivateField(writer, "producer", producer);
+
+            writer.write(new GenericInternalRow(new Object[]{"a".getBytes()}));
+            Thread other = new Thread(() -> producer.failPending((short) 10002));
+            other.start();
+            other.join();
+
+            assertThatThrownBy(writer::commit)
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("lastCode=10002");
+        }
+
+        @Test
+        void brokerUnreachableClassification() {
+            assertThat(RabbitMQDataWriter.isBrokerUnreachable(new IOException("init",
+                    new com.rabbitmq.stream.StreamException("connect",
+                            new java.nio.channels.ClosedChannelException())))).isTrue();
+            assertThat(RabbitMQDataWriter.isBrokerUnreachable(new IOException("init",
+                    new java.net.ConnectException("refused")))).isTrue();
+            assertThat(RabbitMQDataWriter.isBrokerUnreachable(new IOException("init",
+                    new com.rabbitmq.stream.StreamNotAvailableException("s")))).isTrue();
+            assertThat(RabbitMQDataWriter.isBrokerUnreachable(new IOException("init",
+                    new com.rabbitmq.stream.StreamDoesNotExistException("s")))).isFalse();
+            assertThat(RabbitMQDataWriter.isBrokerUnreachable(new IOException("init",
+                    new com.rabbitmq.stream.AuthenticationFailureException("no", (short) 8)))).isFalse();
+            assertThat(RabbitMQDataWriter.isBrokerUnreachable(new IOException("init",
+                    new com.rabbitmq.stream.StreamException("refused",
+                            com.rabbitmq.stream.Constants.RESPONSE_CODE_ACCESS_REFUSED)))).isFalse();
+            assertThat(RabbitMQDataWriter.isBrokerUnreachable(new IOException("init",
+                    new javax.net.ssl.SSLHandshakeException("bad cert")))).isFalse();
+            assertThat(RabbitMQDataWriter.isBrokerUnreachable(
+                    new IllegalArgumentException("bad option",
+                            new java.net.ConnectException("refused")))).isFalse();
+            assertThat(RabbitMQDataWriter.isBrokerUnreachable(new IOException("other"))).isFalse();
+        }
+
+        @Test
         void commitIncludesAggregatedConfirmationFailureCount() throws Exception {
             RabbitMQDataWriter writer = new RabbitMQDataWriter(
                     minimalSinkOptions(), minimalSinkSchema(), 0, 1, -1);
@@ -1878,6 +1975,51 @@ class RabbitMQWriteTest {
         @Override
         public StructType schema() {
             return schema;
+        }
+    }
+
+    /** Rejects sends on the calling thread, as a recovering producer does, then accepts. */
+    private static final class RecoveringProducer implements com.rabbitmq.stream.Producer {
+        private static final com.rabbitmq.stream.codec.QpidProtonCodec CODEC =
+                new com.rabbitmq.stream.codec.QpidProtonCodec();
+        private final java.util.List<String> accepted = new java.util.ArrayList<>();
+        private int toReject;
+        private int rejected;
+
+        private RecoveringProducer(int toReject) {
+            this.toReject = toReject;
+        }
+
+        void rejectNext(int count) {
+            toReject = count;
+        }
+
+        @Override
+        public com.rabbitmq.stream.MessageBuilder messageBuilder() {
+            return CODEC.messageBuilder();
+        }
+
+        @Override
+        public long getLastPublishingId() {
+            return 0L;
+        }
+
+        @Override
+        public void send(com.rabbitmq.stream.Message message,
+                         com.rabbitmq.stream.ConfirmationHandler confirmationHandler) {
+            if (toReject > 0) {
+                toReject--;
+                rejected++;
+                confirmationHandler.handle(new com.rabbitmq.stream.ConfirmationStatus(message, false,
+                        com.rabbitmq.stream.Constants.CODE_PRODUCER_NOT_AVAILABLE));
+                return;
+            }
+            accepted.add(new String(message.getBodyAsBinary()));
+            confirmationHandler.handle(new com.rabbitmq.stream.ConfirmationStatus(message, true, (short) 0));
+        }
+
+        @Override
+        public void close() {
         }
     }
 

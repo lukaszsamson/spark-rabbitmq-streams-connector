@@ -26,7 +26,7 @@ Provides a Spark DataSource V2 connector that reads from and writes to [RabbitMQ
 | Apache Spark | 3.5.x, 4.0.x, 4.1.x, 4.2.x, 4.3.x |
 | Java | 17, 21 |
 | RabbitMQ | 4.3.x, 4.4.x (the series maintained upstream; integration-tested). Older brokers are no longer tested. Streams created with a nonzero initial offset need 4.4+. |
-| rabbitmq-stream-java-client | 1.13.1 |
+| rabbitmq-stream-java-client | 1.13.2 |
 | Scala | 2.12 (Spark 3.5 only), 2.13 |
 
 ### Artifacts
@@ -316,6 +316,7 @@ By default, unrecognized columns cause an error. Set `ignoreUnknownColumns=true`
 | `publisherConfirmTimeoutMs` | long | — | Publisher confirm timeout (`0` disables timeout and waits for confirms indefinitely) |
 | `maxInFlight` | int | — | Max unconfirmed messages |
 | `enqueueTimeoutMs` | long | 10000 | Send blocking timeout when `maxInFlight` reached |
+| `recoveryWaitTimeoutMs` | long | 120000 | How long a write task waits for the broker during an outage before failing: it re-sends a row the recovering producer rejected, and retries opening the connection when the task starts while the broker is unreachable. `0` fails immediately. See [Broker outages during a write](#broker-outages-during-a-write). |
 | `batchPublishingDelayMs` | long | — | Batch publishing delay |
 | `compression` | string | none | Compression: `none`, `gzip`, `snappy`, `lz4`, `zstd` (requires `subEntrySize > 1`) |
 | `subEntrySize` | int | — | Sub-entry size (>1 enables batching/compression; disables dedup guarantees) |
@@ -481,6 +482,16 @@ When producers use sub-entry batching with compression, a consumer must decompre
 ### Streams with a nonzero initial offset
 
 RabbitMQ 4.4 can create a stream whose first record has a chosen offset (`x-stream-initial-offset`). Such streams are supported, including a query that starts while the stream is still empty and resumes from its checkpoint with `failOnDataLoss=true`. While such a stream is empty the broker reports the same statistics as a stream holding one record, so the connector reads from that offset once to tell them apart; this adds up to about one second to planning while the stream stays empty. The same read happens once for a stream that really holds a single record. Set the JVM system property `rabbitmq.streams.connector.initialOffsetDetection=false` on the driver and executors to turn the detection off when no stream uses an initial offset.
+
+## Broker outages during a write
+
+A write task rides out a broker outage of up to `recoveryWaitTimeoutMs` (default 120 s, the Kafka producer's default `delivery.timeout.ms`):
+
+- **Rows sent while the connection is recovering.** The RabbitMQ client rejects such a send instead of queueing it. The writer re-sends the same row, in order and with the same publishing ID, until the producer accepts it. Nothing is duplicated, because a rejected send never left the client.
+- **Tasks that start during the outage.** Opening the connection is retried while the broker is unreachable (connection refused or closed, timeouts, locator or stream not available). A missing stream, failed authentication, TLS errors and invalid options still fail at once.
+- **Rows already in flight** are re-published by the client after recovery (`retryOnRecovery`, on by default) and are still bounded by `publisherConfirmTimeoutMs`.
+
+When the wait runs out the task fails and Spark's task retry (`spark.task.maxFailures`) takes over, as before. Set `recoveryWaitTimeoutMs=0` to fail on the first rejected send. A superstream row that fans out to several partitions is not re-sent when only some of them reject it; that still fails the task.
 
 ## Limitations
 

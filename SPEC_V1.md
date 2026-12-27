@@ -280,7 +280,11 @@ Type coercion notes:
   - Deduplication is not guaranteed when sub-entry batching/compression is enabled.
   - Streaming deduplication requires `spark.speculation=false`; the connector fails fast otherwise.
 - `retryOnRecovery` remains enabled for at-least-once semantics.
-- `retryOnRecovery` covers messages already in flight when the connection drops. A `send()` issued while the producer is still recovering is rejected by the client (`CODE_PRODUCER_NOT_AVAILABLE`, 10002) and fails the task, as does a task that starts while the broker is unreachable. Recovery from a broker outage therefore relies on Spark task retries (`spark.task.maxFailures`) or a re-run of the write; already-published rows are then duplicated unless deduplication applies.
+- `retryOnRecovery` covers messages already in flight when the connection drops; they stay bounded by `publisherConfirmTimeoutMs`.
+- A `send()` issued while the producer is still recovering is rejected by the client on the calling thread (`CODE_PRODUCER_NOT_AVAILABLE`, 10002). The writer re-sends the same message, in order and with the same publishing ID, every 200 ms until it is accepted or `recoveryWaitTimeoutMs` (default 120000, the Kafka producer's default `delivery.timeout.ms`) has elapsed since the first rejection of that row. A rejected send never left the client, so the re-send cannot duplicate.
+- Only a rejection made inside `send()` is re-sent. A 10002 confirmation delivered later, on another thread, is a failure. For a superstream row routed to several partitions, the row is re-sent only when every route rejected it; a partial rejection fails the task, since re-sending would duplicate the accepted copies.
+- A task that starts while the broker is unreachable retries opening its environment and producer within the same budget. Only connectivity failures are retried (connection refused/closed, socket and DNS errors, timeouts, locator not available, stream not available). A missing stream, authentication failure, any other broker response code, TLS errors and invalid options fail at once.
+- `recoveryWaitTimeoutMs=0` restores fail-fast. When the budget runs out the task fails and Spark task retries (`spark.task.maxFailures`) apply; already-published rows are then duplicated unless deduplication applies.
 - Register a `Resource.StateListener` on producers to log RECOVERING/CLOSED transitions.
 
 ### Producer send model
@@ -423,6 +427,7 @@ Type coercion notes:
 - `publisherConfirmTimeoutMs` (long)
 - `maxInFlight` (int; maps to `maxUnconfirmedMessages`)
 - `enqueueTimeoutMs` (long; default 10000; controls how long `send()` blocks when `maxInFlight` is reached before failing)
+- `recoveryWaitTimeoutMs` (long >= 0; default 120000; how long a write task waits for a recovering producer or an unreachable broker before failing; 0 disables the wait)
 - `batchPublishingDelayMs` (long; may be overridden by dynamic batching)
 - `compression` (none|gzip|snappy|lz4|zstd; requires sub-entry batching)
 - `subEntrySize` (int; >1 enables batching/compression; disables dedup guarantees)
@@ -467,7 +472,7 @@ Type coercion notes:
 
 ## Compatibility and packaging
 - Spark 3.5 (Scala 2.12 and 2.13), 4.0, 4.1, 4.2 and 4.3 DataSource V2 APIs, one artifact per line (`spark35`, `spark35_2.12`, `spark40`, `spark41`, `spark42`, `spark43`). Shared code compiles against Spark 4.0. Spark 4.0 is end-of-life upstream: its artifact is built, unit-tested and published, but it is not in the CI integration-test matrix.
-- `rabbitmq-stream-java-client` 1.13.1.
+- `rabbitmq-stream-java-client` 1.13.2.
 - Build for Java 17 bytecode; runtime compatible with Java 17-21.
 - Shade RabbitMQ Streams client and transitive Netty/codec dependencies to avoid Spark classpath conflicts; relocate packages and document that only NIO transport is supported when shaded. The client's credentials library (`com.rabbitmq.client:credentials`) and Gson are bundled and relocated too: client 1.12+ loads them when an environment is built, with or without OAuth 2.
 - CI runs every distributable jar on a classpath of its own (plus `slf4j-api`) and builds a client environment builder from it, so a dependency missing from the shaded jar fails the build.

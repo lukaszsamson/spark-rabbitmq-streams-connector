@@ -106,6 +106,7 @@ public final class ConnectorOptions implements Serializable {
     public static final String PUBLISHER_CONFIRM_TIMEOUT_MS = "publisherConfirmTimeoutMs";
     public static final String MAX_IN_FLIGHT = "maxInFlight";
     public static final String ENQUEUE_TIMEOUT_MS = "enqueueTimeoutMs";
+    public static final String RECOVERY_WAIT_TIMEOUT_MS = "recoveryWaitTimeoutMs";
     public static final String BATCH_PUBLISHING_DELAY_MS = "batchPublishingDelayMs";
     public static final String COMPRESSION = "compression";
     public static final String SUB_ENTRY_SIZE = "subEntrySize";
@@ -175,6 +176,8 @@ public final class ConnectorOptions implements Serializable {
     public static final int DEFAULT_ESTIMATED_MESSAGE_SIZE_BYTES = 1024;
     public static final long DEFAULT_TAIL_PROBE_CACHE_MS = 1_000L;
     public static final long DEFAULT_ENQUEUE_TIMEOUT_MS = 10_000L;
+    /** Matches the Kafka producer's default {@code delivery.timeout.ms}. */
+    public static final long DEFAULT_RECOVERY_WAIT_TIMEOUT_MS = 120_000L;
     public static final CompressionType DEFAULT_COMPRESSION = CompressionType.NONE;
     public static final RoutingStrategyType DEFAULT_ROUTING_STRATEGY = RoutingStrategyType.HASH;
     public static final boolean DEFAULT_IGNORE_UNKNOWN_COLUMNS = false;
@@ -258,6 +261,7 @@ public final class ConnectorOptions implements Serializable {
     private final Long publisherConfirmTimeoutMs;
     private final Integer maxInFlight;
     private final long enqueueTimeoutMs;
+    private final long recoveryWaitTimeoutMs;
     private final Long batchPublishingDelayMs;
     private final CompressionType compression;
     private final Integer subEntrySize;
@@ -405,6 +409,8 @@ public final class ConnectorOptions implements Serializable {
         this.maxInFlight = getInteger(options, MAX_IN_FLIGHT);
         this.enqueueTimeoutMs = getLongPrimitive(options, ENQUEUE_TIMEOUT_MS,
                 DEFAULT_ENQUEUE_TIMEOUT_MS);
+        this.recoveryWaitTimeoutMs = getLongPrimitive(options, RECOVERY_WAIT_TIMEOUT_MS,
+                DEFAULT_RECOVERY_WAIT_TIMEOUT_MS);
         this.batchPublishingDelayMs = getLong(options, BATCH_PUBLISHING_DELAY_MS);
         this.compression = parseEnum(options, COMPRESSION,
                 CompressionType::fromString, DEFAULT_COMPRESSION);
@@ -897,6 +903,10 @@ public final class ConnectorOptions implements Serializable {
             throw new IllegalArgumentException(
                     "'" + MAX_IN_FLIGHT + "' must be > 0, got: " + maxInFlight);
         }
+        if (recoveryWaitTimeoutMs < 0) {
+            throw new IllegalArgumentException(
+                    "'" + RECOVERY_WAIT_TIMEOUT_MS + "' must be >= 0, got: " + recoveryWaitTimeoutMs);
+        }
         if (enqueueTimeoutMs < 0) {
             throw new IllegalArgumentException(
                     "'" + ENQUEUE_TIMEOUT_MS + "' must be >= 0, got: " + enqueueTimeoutMs);
@@ -1102,6 +1112,7 @@ public final class ConnectorOptions implements Serializable {
     public Long getPublisherConfirmTimeoutMs() { return publisherConfirmTimeoutMs; }
     public Integer getMaxInFlight() { return maxInFlight; }
     public long getEnqueueTimeoutMs() { return enqueueTimeoutMs; }
+    public long getRecoveryWaitTimeoutMs() { return recoveryWaitTimeoutMs; }
     public Long getBatchPublishingDelayMs() { return batchPublishingDelayMs; }
     public CompressionType getCompression() { return compression; }
     public Integer getSubEntrySize() { return subEntrySize; }
