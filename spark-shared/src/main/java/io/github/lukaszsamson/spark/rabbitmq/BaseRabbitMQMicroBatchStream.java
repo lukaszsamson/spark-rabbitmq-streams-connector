@@ -715,7 +715,7 @@ class BaseRabbitMQMicroBatchStream
                 LOG.warn("Start offset {} is before first available {} in stream '{}', " +
                                 "advancing to first available (data loss detected)",
                         startOff, firstAvailable, stream);
-                if (endOff != Long.MAX_VALUE
+                if (endOff != Long.MAX_VALUE && endOff > firstAvailable
                         && holdsNoMessageInRange(env, stream, firstAvailable, endOff)) {
                     LOG.warn("Stream '{}' holds no message in [{}, {}): retention removed the "
                                     + "records and only non-message entries (stored offsets) remain; "
