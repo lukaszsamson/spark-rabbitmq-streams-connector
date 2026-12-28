@@ -151,6 +151,10 @@ final class StreamStatsResolver {
         cache.put(key, value);
     }
 
+    static boolean isDetectionEnabled() {
+        return detectionEnabled;
+    }
+
     /** Test hook. */
     static void setDetectionEnabled(boolean enabled) {
         detectionEnabled = enabled;

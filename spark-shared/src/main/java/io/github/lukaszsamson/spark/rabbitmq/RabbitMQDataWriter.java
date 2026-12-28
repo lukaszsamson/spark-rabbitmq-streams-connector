@@ -48,6 +48,15 @@ final class RabbitMQDataWriter implements DataWriter<InternalRow> {
 
     private final RowToMessageConverter converter;
 
+    /** How often a rejected send or a failed connection attempt is retried while waiting. */
+    private static final long RECOVERY_POLL_INTERVAL_MS = 200L;
+    private static final long INIT_RETRY_INTERVAL_MS = 1_000L;
+
+    // Set only around producer.send() on the task thread; lets the confirmation handler
+    // tell a rejection made inside send() from a confirmation delivered later.
+    private volatile Thread sendingThread;
+    private int syncRejections;
+
     private boolean pooledEnvironment = false;
     private Environment environment;
     private Producer producer;
@@ -163,54 +172,7 @@ final class RabbitMQDataWriter implements DataWriter<InternalRow> {
                 }
             }
 
-            // Track at least one outstanding confirm; superstream routing can fan a
-            // logical row out to multiple partition streams.
-            SendConfirmTracker sendConfirmTracker = new SendConfirmTracker();
-            activeSendConfirmTrackers.add(sendConfirmTracker);
-            outstandingConfirms.incrementAndGet();
-            long sendStartNanos = System.nanoTime();
-
-            // Send with confirmation handler
-            try {
-                activeSendConfirmTracker.set(sendConfirmTracker);
-                producer.send(message, confirmationStatus -> {
-                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(
-                            System.nanoTime() - sendStartNanos);
-                    writeLatencyMs.addAndGet(Math.max(0L, elapsedMs));
-                    if (sendConfirmTracker.reconcileConfirmation()) {
-                        if (!confirmationStatus.isConfirmed()) {
-                            confirmationFailureCount.incrementAndGet();
-                            lastConfirmationFailureCode.set(confirmationStatus.getCode());
-                            publishErrors.incrementAndGet();
-                            sendError.compareAndSet(null,
-                                    new IOException("Message confirmation failed with code " +
-                                            confirmationStatus.getCode() +
-                                            " on partition " + partitionId));
-                        } else {
-                            publishConfirms.incrementAndGet();
-                        }
-                    } else if (!confirmationStatus.isConfirmed()) {
-                        // Late negative confirmation arriving after the tracker was
-                        // already reconciled by close/CLOSED-state path. The
-                        // failure was already counted at reconciliation time;
-                        // log only to avoid double-counting metrics or sendError.
-                        LOG.debug("Late negative confirmation on partition {} after " +
-                                        "tracker reconciliation (code {}); not double-counting",
-                                partitionId, confirmationStatus.getCode());
-                    }
-                    synchronized (confirmMonitor) {
-                        long remaining = outstandingConfirms.get();
-                        if (remaining == 0 || sendError.get() != null) {
-                            confirmMonitor.notifyAll();
-                        }
-                    }
-                });
-            } catch (Exception e) {
-                sendConfirmTracker.reconcilePendingAsErrors();
-                throw new IOException("Failed to send message on partition " + partitionId, e);
-            } finally {
-                activeSendConfirmTracker.compareAndSet(sendConfirmTracker, null);
-            }
+            sendWithRecoveryWait(message);
 
             // Track metrics
             recordsWritten++;
@@ -222,6 +184,123 @@ final class RabbitMQDataWriter implements DataWriter<InternalRow> {
         } catch (RuntimeException e) {
             cleanupAfterWriteFailure(e);
             throw e;
+        }
+    }
+
+    /**
+     * Sends one message. A producer whose connection is recovering rejects the send on the
+     * calling thread ({@code CODE_PRODUCER_NOT_AVAILABLE}) instead of queueing it; the same
+     * message is then re-sent, in order and with the same publishing ID, until the producer
+     * accepts it or {@code recoveryWaitTimeoutMs} runs out.
+     */
+    private void sendWithRecoveryWait(Message message) throws IOException {
+        long sendStartNanos = System.nanoTime();
+        long recoveryWaitMs = options.getRecoveryWaitTimeoutMs();
+        long deadlineNanos = 0L;
+        boolean waiting = false;
+        while (true) {
+            // Track at least one outstanding confirm; superstream routing can fan a
+            // logical row out to multiple partition streams.
+            SendConfirmTracker sendConfirmTracker = new SendConfirmTracker();
+            activeSendConfirmTrackers.add(sendConfirmTracker);
+            outstandingConfirms.incrementAndGet();
+
+            syncRejections = 0;
+            try {
+                activeSendConfirmTracker.set(sendConfirmTracker);
+                sendingThread = recoveryWaitMs > 0 ? Thread.currentThread() : null;
+                producer.send(message, confirmationStatus -> {
+                    if (confirmationStatus.getCode() == Constants.CODE_PRODUCER_NOT_AVAILABLE
+                            && Thread.currentThread() == sendingThread) {
+                        // Rejected inside send(): nothing left the client. Decided below.
+                        syncRejections++;
+                        return;
+                    }
+                    onConfirmation(sendConfirmTracker, confirmationStatus.isConfirmed(),
+                            confirmationStatus.getCode(), sendStartNanos);
+                });
+            } catch (Exception e) {
+                sendConfirmTracker.reconcilePendingAsErrors();
+                throw new IOException("Failed to send message on partition " + partitionId, e);
+            } finally {
+                sendingThread = null;
+                activeSendConfirmTracker.compareAndSet(sendConfirmTracker, null);
+            }
+
+            int rejected = syncRejections;
+            if (rejected == 0) {
+                if (waiting) {
+                    LOG.info("Producer for partition {} accepted sends again after {} ms",
+                            partitionId,
+                            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - sendStartNanos));
+                }
+                return;
+            }
+            long nowNanos = System.nanoTime();
+            if (!waiting) {
+                waiting = true;
+                deadlineNanos = nowNanos + TimeUnit.MILLISECONDS.toNanos(recoveryWaitMs);
+                LOG.warn("Producer for partition {} is not available; waiting up to {} ms for it "
+                        + "to recover before failing the task", partitionId, recoveryWaitMs);
+            }
+            // Re-send only when every route was rejected: with a superstream fan-out a
+            // partial rejection means some copies are already on their way, and sending
+            // the row again would duplicate them.
+            boolean nothingSent = rejected == sendConfirmTracker.expectedConfirms();
+            if (!nothingSent || nowNanos - deadlineNanos >= 0 || sendError.get() != null) {
+                for (int i = 0; i < rejected; i++) {
+                    onConfirmation(sendConfirmTracker, false,
+                            Constants.CODE_PRODUCER_NOT_AVAILABLE, sendStartNanos);
+                }
+                if (!nothingSent) {
+                    return; // surfaced by the next write() or by commit(), as before
+                }
+                throw new IOException("Producer for partition " + partitionId
+                        + " did not recover within " + ConnectorOptions.RECOVERY_WAIT_TIMEOUT_MS
+                        + "=" + recoveryWaitMs + " ms" + confirmationFailureSummary(),
+                        sendError.get());
+            }
+            sendConfirmTracker.discardPending();
+            try {
+                Thread.sleep(Math.max(1L, Math.min(RECOVERY_POLL_INTERVAL_MS,
+                        TimeUnit.NANOSECONDS.toMillis(deadlineNanos - nowNanos))));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted waiting for producer recovery on partition "
+                        + partitionId, e);
+            }
+        }
+    }
+
+    private void onConfirmation(SendConfirmTracker sendConfirmTracker, boolean confirmed,
+                                short code, long sendStartNanos) {
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - sendStartNanos);
+        writeLatencyMs.addAndGet(Math.max(0L, elapsedMs));
+        if (sendConfirmTracker.reconcileConfirmation()) {
+            if (!confirmed) {
+                confirmationFailureCount.incrementAndGet();
+                lastConfirmationFailureCode.set(code);
+                publishErrors.incrementAndGet();
+                sendError.compareAndSet(null,
+                        new IOException("Message confirmation failed with code " + code +
+                                " on partition " + partitionId));
+            } else {
+                publishConfirms.incrementAndGet();
+            }
+        } else if (!confirmed) {
+            // Late negative confirmation arriving after the tracker was
+            // already reconciled by close/CLOSED-state path. The
+            // failure was already counted at reconciliation time;
+            // log only to avoid double-counting metrics or sendError.
+            LOG.debug("Late negative confirmation on partition {} after " +
+                            "tracker reconciliation (code {}); not double-counting",
+                    partitionId, code);
+        }
+        synchronized (confirmMonitor) {
+            long remaining = outstandingConfirms.get();
+            if (remaining == 0 || sendError.get() != null) {
+                confirmMonitor.notifyAll();
+            }
         }
     }
 
@@ -360,6 +439,11 @@ final class RabbitMQDataWriter implements DataWriter<InternalRow> {
 
     // ---- Producer initialization ----
 
+    /**
+     * Opens the producer. When the broker cannot be reached (a task that starts during an
+     * outage) the attempt is repeated within the same {@code recoveryWaitTimeoutMs} budget
+     * that a rejected send gets; any other failure is final.
+     */
     private void initProducer() throws IOException {
         if (epochId >= 0) {
             try {
@@ -368,10 +452,90 @@ final class RabbitMQDataWriter implements DataWriter<InternalRow> {
                 throw new IOException(e.getMessage(), e);
             }
         }
-        environment = EnvironmentPool.getInstance().acquire(options);
-        pooledEnvironment = true;
+        long recoveryWaitMs = options.getRecoveryWaitTimeoutMs();
+        long startNanos = System.nanoTime();
+        long deadlineNanos = startNanos + TimeUnit.MILLISECONDS.toNanos(recoveryWaitMs);
+        boolean waiting = false;
+        while (true) {
+            try {
+                initProducerOnce();
+                if (waiting) {
+                    LOG.info("Producer for partition {} connected after {} ms", partitionId,
+                            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
+                }
+                return;
+            } catch (IOException | RuntimeException e) {
+                long remainingNanos = deadlineNanos - System.nanoTime();
+                if (recoveryWaitMs <= 0 || remainingNanos <= 0 || !isBrokerUnreachable(e)) {
+                    if (waiting) {
+                        e.addSuppressed(new IOException("Broker still unreachable after "
+                                + ConnectorOptions.RECOVERY_WAIT_TIMEOUT_MS + "=" + recoveryWaitMs
+                                + " ms"));
+                    }
+                    throw e;
+                }
+                if (!waiting) {
+                    waiting = true;
+                    LOG.warn("Broker unreachable while opening the producer for partition {}; "
+                                    + "retrying for up to {} ms: {}",
+                            partitionId, recoveryWaitMs, e.toString());
+                }
+                try {
+                    Thread.sleep(Math.max(1L, Math.min(INIT_RETRY_INTERVAL_MS,
+                            TimeUnit.NANOSECONDS.toMillis(remainingNanos))));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted waiting for the broker on partition "
+                            + partitionId, interrupted);
+                }
+            }
+        }
+    }
+
+    /**
+     * True when the failure says the broker could not be reached or is not ready yet, as
+     * opposed to a rejection that waiting cannot fix (missing stream, bad credentials,
+     * TLS or option errors).
+     */
+    static boolean isBrokerUnreachable(Throwable failure) {
+        boolean unreachable = false;
+        Throwable current = failure;
+        for (int depth = 0; current != null && depth < 32; depth++, current = current.getCause()) {
+            if (current instanceof com.rabbitmq.stream.StreamDoesNotExistException
+                    || current instanceof com.rabbitmq.stream.AuthenticationFailureException
+                    || current instanceof javax.net.ssl.SSLException
+                    || current instanceof java.security.GeneralSecurityException
+                    || current instanceof IllegalArgumentException) {
+                return false;
+            }
+            if (current instanceof com.rabbitmq.stream.StreamException streamException) {
+                short code = streamException.getCode();
+                if (code == Constants.RESPONSE_CODE_STREAM_NOT_AVAILABLE) {
+                    unreachable = true;
+                } else if (code > 0 && code != Constants.RESPONSE_CODE_OK) {
+                    return false; // the broker answered, and said no
+                }
+            }
+            if (current instanceof com.rabbitmq.stream.StreamNotAvailableException
+                    || current instanceof java.net.ConnectException
+                    || current instanceof java.net.SocketException
+                    || current instanceof java.net.UnknownHostException
+                    || current instanceof java.nio.channels.ClosedChannelException
+                    || current instanceof java.util.concurrent.TimeoutException
+                    || current.getClass().getSimpleName().equals("LocatorNotAvailableException")
+                    || current.getClass().getSimpleName().equals("TimeoutStreamException")
+                    || current.getClass().getSimpleName().equals("ConnectionStreamException")) {
+                unreachable = true;
+            }
+        }
+        return unreachable;
+    }
+
+    private void initProducerOnce() throws IOException {
         String derivedName = null;
         try {
+            environment = EnvironmentPool.getInstance().acquire(options);
+            pooledEnvironment = true;
             ProducerBuilder builder;
             if (options.isSuperStreamMode()) {
                 builder = buildSuperStreamProducer();
@@ -693,6 +857,20 @@ final class RabbitMQDataWriter implements DataWriter<InternalRow> {
 
     private final class SendConfirmTracker {
         private final AtomicLong pendingConfirms = new AtomicLong(1);
+        private final AtomicLong expectedConfirms = new AtomicLong(1);
+
+        long expectedConfirms() {
+            return expectedConfirms.get();
+        }
+
+        /** Forget a send that never left the client: no confirm will come, no error either. */
+        void discardPending() {
+            long pending = pendingConfirms.getAndSet(0);
+            activeSendConfirmTrackers.remove(this);
+            if (pending > 0) {
+                outstandingConfirms.accumulateAndGet(pending, (cur, p) -> Math.max(0L, cur - p));
+            }
+        }
 
         boolean tryAddExpectedConfirms(long additionalConfirms) {
             while (true) {
@@ -702,6 +880,7 @@ final class RabbitMQDataWriter implements DataWriter<InternalRow> {
                     return false;
                 }
                 if (pendingConfirms.compareAndSet(current, current + additionalConfirms)) {
+                    expectedConfirms.addAndGet(additionalConfirms);
                     return true;
                 }
             }

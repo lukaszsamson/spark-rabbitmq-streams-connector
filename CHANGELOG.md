@@ -17,16 +17,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `requestedMaxFrameSize` and `maxFrameSizeBeforeAuthentication` options.
 - `maxUncompressedSubEntryBatchSize` and `maxUncompressedSizePerChunk` options to bound consumer-side decompression of compressed sub-entry batches.
 - Streams created with a nonzero initial offset (RabbitMQ 4.4, `x-stream-initial-offset`) are supported, including queries that start while the stream is still empty.
+- `recoveryWaitTimeoutMs` sink option (default 120000). A write task now waits for the broker during an outage instead of failing on the first row: rows the recovering producer rejects are re-sent in order, and a task that starts while the broker is unreachable retries its connection. `0` restores the previous fail-fast behaviour.
 
 ### Changed
 - Spark 4.0 is end-of-life upstream and is no longer in the CI integration-test matrix. The `spark-rabbitmq-streams-connector-spark40` artifact is still built, unit-tested and published.
 - RabbitMQ 4.3 and 4.4 are the supported and tested broker series; integration tests run on 4.4, with one job on 4.3.
-- Upgraded `rabbitmq-stream-java-client` from 1.6.0 to 1.13.1. This brings upstream fixes for compressed sub-entry publishing and recovery, leaked in-flight permits, consumer recovery, and UTF-8 wire lengths. The client now decodes AMQP 1.0 with its internal codec by default and delivers resource state events asynchronously.
+- Upgraded `rabbitmq-stream-java-client` from 1.6.0 to 1.13.2. This brings upstream fixes for producer recovery when a stream is not yet available, compressed sub-entry publishing and recovery, leaked in-flight permits, consumer recovery, and UTF-8 wire lengths. The client now decodes AMQP 1.0 with its internal codec by default and delivers resource state events asynchronously.
 - The shaded jars now bundle and relocate the client's credentials library and Gson, which client 1.12+ needs even without OAuth 2. CI runs each distributable jar on its own classpath to catch missing dependencies.
 - Integration tests run against Spark 4.3 by default.
 - Release automation now uses Central Publishing Maven Plugin `0.11.0`, waits for automatic publication, and can resume an already-validated Central deployment for up to 30 minutes without uploading duplicate artifacts.
 
 ### Fixed
+- With `failOnDataLoss=false`, a micro-batch no longer plans a read over offsets that hold no messages after retention has removed every record. The offsets a stream still reports can then belong to the connector's own stored-offset entries (`storeBrokerOffsets`), and the reader waited for a message that could not arrive until `maxWaitMs` ran out.
 - Stopping a query now stores the offset of its last completed batch on the broker (`storeBrokerOffsets`). Spark never passes the final batch to `commit()`, so `stop()` used to store the previous batch's offset whenever any earlier commit had been seen, for example after every checkpoint resume.
 - Transient RabbitMQ stream-stat RPC failures during connection or super-stream partition recovery are retried without masking missing/unavailable-stream data-loss semantics or Spark query cancellation.
 
